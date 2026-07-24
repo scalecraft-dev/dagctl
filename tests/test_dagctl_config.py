@@ -8,7 +8,7 @@ from typing import Any, Dict
 import pytest
 import yaml
 
-from dagctl.dagctl_config import DagctlConfig
+from dagctl.cloud.config import DagctlConfig
 
 
 class TestDagctlConfigInit:
@@ -253,13 +253,13 @@ class TestAuth0Config:
         """Test getting Auth0 domain."""
         config = DagctlConfig()
         domain = config.get_auth0_domain()
-        assert domain == "dev-5gjswt61ohlm4zln.us.auth0.com"
+        assert domain == "dagctl-us-1.us.auth0.com"
 
     def test_get_auth0_client_id(self, temp_dagctl_home: Path):
         """Test getting Auth0 client ID."""
         config = DagctlConfig()
         client_id = config.get_auth0_client_id()
-        assert client_id == "RL1FizgZNQDlJ8oluFQlMVd608IAR9Cu"
+        assert client_id == "JxXl18ostdRfEpnLkgcv2i2DfcdjOChI"
 
 
 class TestPGProxyConfig:

@@ -7,7 +7,7 @@ from typing import Any, Dict
 import pytest
 import yaml
 
-from dagctl.project_commands import (
+from dagctl.cloud.projects import (
     convert_yaml_to_python_config,
     detect_config_format,
     detect_gateways_from_config,

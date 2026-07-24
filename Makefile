@@ -98,6 +98,36 @@ format: ## Format code
 	black dagctl/
 	ruff check --fix dagctl/
 
+# ---------------------------------------------------------------------------
+# Kind cluster (E2E testing)
+# ---------------------------------------------------------------------------
+
+KIND_CLUSTER ?= dagctl-test
+KIND_IMAGE ?= dagctl-worker:test
+
+kind-up: ## Create a kind cluster for E2E testing
+	@echo "Creating kind cluster '$(KIND_CLUSTER)'..."
+	kind create cluster --name $(KIND_CLUSTER)
+	@echo "Applying K8s manifests..."
+	kubectl --context kind-$(KIND_CLUSTER) apply -k k8s/
+	@echo "Kind cluster ready."
+
+kind-down: ## Delete the kind cluster
+	kind delete cluster --name $(KIND_CLUSTER)
+
+kind-build: ## Build and load the worker image into kind
+	@echo "Building worker image..."
+	docker build -t $(KIND_IMAGE) -f Dockerfile ..
+	@echo "Loading image into kind..."
+	kind load docker-image $(KIND_IMAGE) --name $(KIND_CLUSTER)
+	@echo "Image loaded."
+
+kind-deploy: kind-build ## Build, load, and apply manifests
+	kubectl --context kind-$(KIND_CLUSTER) apply -k k8s/
+
+test-e2e: ## Run E2E tests (requires kind cluster)
+	pytest tests/e2e/ -v -m e2e --timeout=300
+
 # Complete workflow for test PyPI
 release-test: clean build verify upload-test ## Complete release workflow for Test PyPI
 

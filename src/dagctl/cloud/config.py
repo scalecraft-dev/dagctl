@@ -4,7 +4,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
 import yaml
 
@@ -20,17 +20,17 @@ class DagctlConfig:
     def __init__(self) -> None:
         """Initialize config, creating directories if needed."""
         self._ensure_config_dir()
-        self._config: Dict[str, Any] = self._load_config()
+        self._config: dict[str, Any] = self._load_config()
 
     def _ensure_config_dir(self) -> None:
         """Ensure ~/.dagctl/ and subdirectories exist with proper permissions."""
         self.CONFIG_DIR.mkdir(mode=0o700, exist_ok=True)
         self.CREDENTIALS_DIR.mkdir(mode=0o700, exist_ok=True)
 
-    def _load_config(self) -> Dict[str, Any]:
+    def _load_config(self) -> dict[str, Any]:
         """Load config from ~/.dagctl/config.yaml."""
         if self.CONFIG_FILE.exists():
-            with open(self.CONFIG_FILE, "r") as f:
+            with open(self.CONFIG_FILE) as f:
                 return yaml.safe_load(f) or {}
         return {}
 
@@ -41,23 +41,23 @@ class DagctlConfig:
         os.chmod(self.CONFIG_FILE, 0o600)
 
     # Organization context
-    def get_current_org(self) -> Optional[str]:
+    def get_current_org(self) -> str | None:
         """Get current organization ID."""
         return self._config.get("current_org")
 
-    def set_current_org(self, org_id: str, org_name: Optional[str] = None) -> None:
+    def set_current_org(self, org_id: str, org_name: str | None = None) -> None:
         """Set current organization."""
         self._config["current_org"] = org_id
         if org_name:
             self._config["current_org_name"] = org_name
         self._save_config()
 
-    def get_current_org_name(self) -> Optional[str]:
+    def get_current_org_name(self) -> str | None:
         """Get current organization name."""
         return self._config.get("current_org_name")
 
     # Project context
-    def get_current_project(self) -> Optional[str]:
+    def get_current_project(self) -> str | None:
         """Get current project name."""
         return self._config.get("current_project")
 
@@ -66,7 +66,7 @@ class DagctlConfig:
         self._config["current_project"] = project
         self._save_config()
 
-    def get_current_project_id(self) -> Optional[str]:
+    def get_current_project_id(self) -> str | None:
         """Get current project ID."""
         return self._config.get("current_project_id")
 
@@ -76,14 +76,14 @@ class DagctlConfig:
         self._save_config()
 
     # Auth tokens
-    def get_auth_tokens(self) -> Optional[Dict[str, Any]]:
+    def get_auth_tokens(self) -> dict[str, Any] | None:
         """Get stored auth tokens."""
         if self.AUTH_FILE.exists():
-            with open(self.AUTH_FILE, "r") as f:
+            with open(self.AUTH_FILE) as f:
                 return json.load(f)
         return None
 
-    def save_auth_tokens(self, tokens: Dict[str, Any]) -> None:
+    def save_auth_tokens(self, tokens: dict[str, Any]) -> None:
         """Save auth tokens to ~/.dagctl/auth.json."""
         with open(self.AUTH_FILE, "w") as f:
             json.dump(tokens, f, indent=2)
@@ -117,7 +117,7 @@ class DagctlConfig:
 
         return True
 
-    def get_access_token(self) -> Optional[str]:
+    def get_access_token(self) -> str | None:
         """Get the current access token (uses id_token for API auth)."""
         tokens = self.get_auth_tokens()
         # The API validates ID tokens, not access tokens
@@ -130,8 +130,8 @@ class DagctlConfig:
         return self.CREDENTIALS_DIR / f"{safe_name}.json"
 
     def get_cached_credentials(
-        self, org: Optional[str] = None, project: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
+        self, org: str | None = None, project: str | None = None
+    ) -> dict[str, Any] | None:
         """Get cached credentials for a project."""
         org = org or self.get_current_org()
         project = project or self.get_current_project()
@@ -142,7 +142,7 @@ class DagctlConfig:
         if not creds_file.exists():
             return None
 
-        with open(creds_file, "r") as f:
+        with open(creds_file) as f:
             creds = json.load(f)
 
         # Check if credentials are expired
@@ -158,7 +158,7 @@ class DagctlConfig:
         return creds
 
     def save_credentials(
-        self, creds: Dict[str, Any], org: Optional[str] = None, project: Optional[str] = None
+        self, creds: dict[str, Any], org: str | None = None, project: str | None = None
     ) -> None:
         """Save credentials to cache."""
         org = org or self.get_current_org()
@@ -201,21 +201,21 @@ class DagctlConfig:
         # Allow manual override if set
         if "pg_proxy_host" in self._config:
             return self._config["pg_proxy_host"]
-        
+
         # Auto-derive from API URL
         # api.dev-us-1.dagctl.io → pg-proxy.dev-us-1.dagctl.io
         # api.dagctl.io → pg-proxy.dagctl.io
         api_url = self.get_api_url()
-        
+
         # Extract hostname from URL
         import urllib.parse
         parsed = urllib.parse.urlparse(api_url)
         hostname = parsed.hostname or "localhost"
-        
+
         # Replace 'api' with 'pg-proxy'
         if hostname.startswith("api."):
             return hostname.replace("api.", "pg-proxy.", 1)
-        
+
         # Fallback to localhost
         return "localhost"
 
@@ -224,7 +224,7 @@ class DagctlConfig:
         return self._config.get("pg_proxy_port", 5432)
 
     # Summary
-    def get_context_summary(self) -> Dict[str, Any]:
+    def get_context_summary(self) -> dict[str, Any]:
         """Get summary of current context."""
         creds = self.get_cached_credentials()
         creds_expiry = None

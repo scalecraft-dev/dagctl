@@ -1,0 +1,15 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY src/ ./src/
+COPY pyproject.toml ./
+
+RUN pip install --no-cache-dir .
+
+COPY tests/e2e/mock_worker_entrypoint.py ./mock_worker_entrypoint.py
+
+ENV DAGCTL_ENVIRONMENT=test
+ENV DAGCTL_PROJECT_PATH=/app
+
+ENTRYPOINT ["python", "mock_worker_entrypoint.py"]
