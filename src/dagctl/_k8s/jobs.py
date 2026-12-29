@@ -1,5 +1,6 @@
 """K8sDispatcher — dispatches task batches as K8s Jobs."""
 
+import hashlib
 import json
 import logging
 import re
@@ -56,6 +57,14 @@ def _label_value(value: str) -> str:
     return cleaned
 
 
+def _scheduler_label(config: ExecutorConfig) -> str:
+    """Label value that marks a Job as belonging to this scheduler."""
+    if config.scheduler_id:
+        return _label_value(str(config.scheduler_id)) or "default"
+    identity = f"{config.environment}\n{config.project_path}"
+    return "auto-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+
 def _api_error_message(exc: ApiException) -> str:
     """The API server's own explanation, which says which field or rule failed."""
     try:
@@ -74,6 +83,7 @@ class K8sDispatcher:
         self._image = config.k8s_image or ""
         self._service_account = config.k8s_service_account or "default"
         self._config = config
+        self._scheduler_label = _scheduler_label(config)
         self._dispatches: dict[str, tuple[str, list[str]]] = {}
 
     def dispatch(
@@ -100,6 +110,7 @@ class K8sDispatcher:
         labels = {
             "app.kubernetes.io/name": "dagctl-worker",
             "app.kubernetes.io/managed-by": "dagctl",
+            "dagctl.io/scheduler": self._scheduler_label,
             "dagctl.io/run-id": _label_value(run_id),
             "dagctl.io/batch-id": _label_value(dispatch_id),
             "dagctl.io/model-fqn": _label_value(model_fqn),
@@ -168,10 +179,17 @@ class K8sDispatcher:
             )
         except ApiException as e:
             status = e.status or 0
-            if 400 <= status < 500 and status not in _RETRYABLE_CREATE_STATUSES:
+            message = _api_error_message(e)
+            # A quota refusal is a 403 that clears by itself as Jobs finish.
+            over_quota = status == 403 and "exceeded quota" in message
+            if (
+                400 <= status < 500
+                and status not in _RETRYABLE_CREATE_STATUSES
+                and not over_quota
+            ):
                 raise DispatchRejectedError(
                     f"Kubernetes rejected Job '{job_name}' (HTTP {status}): "
-                    f"{_api_error_message(e)}"
+                    f"{message}"
                 ) from e
             raise
         self._dispatches[dispatch_id] = (job_name, task_ids)
@@ -256,19 +274,22 @@ class K8sDispatcher:
         return "running"
 
     def reconcile(self) -> dict[str, tuple[str, list[str], bool]]:
-        """Discover dagctl-managed Jobs in the namespace.
+        """Discover this scheduler's Jobs in the namespace.
 
         Returns {new_dispatch_id: (job_name, task_ids, is_complete)}.
         Also re-populates self._dispatches for each discovered Job so poll() works.
+
+        Raises if the Jobs cannot be listed. "Could not look" must never be
+        read as "nothing is running": the caller plans new work on the answer,
+        and planning over live Jobs runs the same intervals twice.
         """
-        try:
-            jobs = self._batch_api.list_namespaced_job(
-                namespace=self._namespace,
-                label_selector="app.kubernetes.io/managed-by=dagctl",
-            )
-        except ApiException:
-            logger.error("Failed to list K8s Jobs for reconciliation", exc_info=True)
-            return {}
+        jobs = self._batch_api.list_namespaced_job(
+            namespace=self._namespace,
+            label_selector=(
+                "app.kubernetes.io/managed-by=dagctl,"
+                f"dagctl.io/scheduler={self._scheduler_label}"
+            ),
+        )
 
         already_tracked = {jn for jn, _ in self._dispatches.values()}
         discovered: dict[str, tuple[str, list[str], bool]] = {}

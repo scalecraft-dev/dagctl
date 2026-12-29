@@ -304,7 +304,8 @@ class Runner:
         )
         self._touch_liveness()
 
-        if not tasks:
+        # Asked to stop while checking: do not record a run that will not execute.
+        if not tasks or not self._running.is_set():
             duration_ms = int((time.monotonic() - start_time) * 1000)
             return RunResult(
                 run_id="", status="idle", summary={}, duration_ms=duration_ms
@@ -458,7 +459,13 @@ class Runner:
         duration_ms = int((time.monotonic() - start_time) * 1000)
         summary = self._scheduler.get_run_summary(run_id)
         summary_dict = {k.value: v for k, v in summary.items()}
-        status = "failed" if self._scheduler.has_failures(run_id) else "completed"
+        if not self._scheduler.is_run_complete(run_id):
+            # Stopped part-way: tasks are still pending or running.
+            status = "interrupted"
+        elif self._scheduler.has_failures(run_id):
+            status = "failed"
+        else:
+            status = "completed"
 
         self._emit(
             event_type="run.completed",
@@ -632,9 +639,28 @@ class Runner:
 
         for dispatch_id, (job_name, task_ids, is_complete) in discovered.items():
             tasks = self._scheduler.get_tasks_by_ids(task_ids)
-            running_tasks = [t for t in tasks if t.state == TaskState.RUNNING]
+            # Only tasks this Job is the current attempt for. A finished Job
+            # from an earlier attempt lingers until its TTL and names the same
+            # task ids as the retry that is running now; its old outcome must
+            # not be applied to the retry.
+            running_tasks = [
+                t for t in tasks
+                if t.state == TaskState.RUNNING and t.job_name == job_name
+            ]
 
             if not running_tasks:
+                if not is_complete:
+                    # A live Job of ours that the state database cannot
+                    # account for (lost or fresh database, superseded
+                    # attempt). It is still writing to the warehouse, so wait
+                    # for it; there is nothing to record when it finishes.
+                    logger.warning(
+                        "Job %s is running but not tracked in state; "
+                        "waiting for it before planning", job_name,
+                    )
+                    with self._in_flight_lock:
+                        self._in_flight[dispatch_id] = []
+                    running_count += 1
                 continue
 
             if not is_complete:
@@ -678,9 +704,12 @@ class Runner:
         with self._in_flight_lock:
             if not self._in_flight:
                 return True
-            logger.info(
-                "Waiting for %d Job(s) from before the restart", len(self._in_flight)
-            )
+            waiting = len(self._in_flight)
+        logger.info("Waiting for %d Job(s) from before the restart", waiting)
+        self._emit(
+            event_type="run.phase_changed",
+            data=RunEventData(phase="draining", summary={"jobs_running": waiting}),
+        )
 
         self._cycle_active.set()
         heartbeat_thread = self._start_heartbeat()

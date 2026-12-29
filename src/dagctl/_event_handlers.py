@@ -17,7 +17,7 @@ class JSONEventHandler:
         d["timestamp"] = event.timestamp.isoformat()
         if event.data and isinstance(event.data, StaleEventData) and event.data.last_heartbeat:
             d["data"]["last_heartbeat"] = event.data.last_heartbeat.isoformat()
-        print(json.dumps(d, default=str))
+        print(json.dumps(d, default=str), flush=True)
 
 
 def _format_duration(ms: int) -> str:

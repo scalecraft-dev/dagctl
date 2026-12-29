@@ -120,3 +120,88 @@ def test_job_state_is_read_without_the_status_subresource():
     assert dispatcher.poll(dispatch_id).is_complete is False
     assert dispatcher.check_job_alive("j") == "running"
     batch_api.read_namespaced_job_status.assert_not_called()
+
+
+def _config(**overrides):
+    base = dict(
+        project_path="/app/project", environment="prod", dispatch_mode="k8s",
+        k8s_namespace="ns", k8s_image="img:1", k8s_service_account="sa",
+    )
+    return ExecutorConfig(**{**base, **overrides})
+
+
+def _dispatcher_for(config, batch_api):
+    with (
+        patch("dagctl._k8s.jobs.k8s_config"),
+        patch("dagctl._k8s.jobs.k8s_client.BatchV1Api", return_value=batch_api),
+        patch("dagctl._k8s.jobs.k8s_client.CoreV1Api"),
+    ):
+        return K8sDispatcher(config)
+
+
+def _scheduler_label_on_job(config):
+    batch_api = MagicMock()
+    _dispatcher_for(config, batch_api).dispatch([_task("db.s.m")], "r", config, job_name="j")
+    job = k8s_client.ApiClient().sanitize_for_serialization(
+        batch_api.create_namespaced_job.call_args.kwargs["body"]
+    )
+    return job["metadata"]["labels"]["dagctl.io/scheduler"]
+
+
+def test_jobs_are_labelled_with_their_scheduler_and_reconcile_lists_only_those():
+    config = _config(scheduler_id="orders-prod")
+    batch_api = MagicMock()
+    batch_api.list_namespaced_job.return_value.items = []
+    dispatcher = _dispatcher_for(config, batch_api)
+
+    dispatcher.reconcile()
+
+    assert _scheduler_label_on_job(config) == "orders-prod"
+    selector = batch_api.list_namespaced_job.call_args.kwargs["label_selector"]
+    assert "dagctl.io/scheduler=orders-prod" in selector.split(",")
+    assert "app.kubernetes.io/managed-by=dagctl" in selector.split(",")
+
+
+def test_default_scheduler_identity_separates_environments_and_projects():
+    labels = {
+        _scheduler_label_on_job(_config()),
+        _scheduler_label_on_job(_config(environment="dev")),
+        _scheduler_label_on_job(_config(project_path="/app/other")),
+    }
+
+    assert len(labels) == 3
+    assert all(LABEL_VALUE.match(v) for v in labels)
+    assert _scheduler_label_on_job(_config()) == _scheduler_label_on_job(_config())
+
+
+def test_scheduler_id_that_is_not_a_valid_label_is_made_valid():
+    assert LABEL_VALUE.match(_scheduler_label_on_job(_config(scheduler_id="team a/orders:prod")))
+
+
+def test_failed_listing_is_raised_not_reported_as_empty():
+    batch_api = MagicMock()
+    batch_api.list_namespaced_job.side_effect = _api_error(503)
+
+    with pytest.raises(ApiException):
+        _dispatcher_for(_config(), batch_api).reconcile()
+
+
+def test_quota_refusal_is_retried_not_treated_as_a_bad_job():
+    batch_api = MagicMock()
+    batch_api.create_namespaced_job.side_effect = _api_error(
+        403, 'jobs.batch "j" is forbidden: exceeded quota: jobs, requested: count/jobs.batch=1'
+    )
+    dispatcher, config = _dispatcher(batch_api)
+
+    with pytest.raises(ApiException) as raised:
+        dispatcher.dispatch([_task("db.s.m")], "run1", config, job_name="j")
+
+    assert not isinstance(raised.value, DispatchRejectedError)
+
+
+@pytest.mark.parametrize("value", ["900", 0, -5, True, None])
+def test_liveness_timeout_must_be_a_positive_number(value):
+    from dagctl.config import ConfigError, validate_dispatch
+
+    with pytest.raises(ConfigError, match="liveness_timeout_seconds"):
+        validate_dispatch(_config(health_liveness_timeout_seconds=value))
