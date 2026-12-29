@@ -5,14 +5,15 @@ from bisect import bisect_left, bisect_right
 from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
-from dagctl.executor import EnvironmentNotFoundError
+from dagctl.executor import EnvironmentNotReadyError
 from dagctl.models import IntervalTask, TaskState, make_task_id
 
 from .sqlmesh_compat import (
     allows_partial_intervals,
     check_intervals_for_environment,
     clear_interval_caches,
-    environment_exists,
+    environment_readiness,
+    fills_intervals_independently,
     is_view_model,
     model_start_ms,
     reset_state_sync,
@@ -23,6 +24,17 @@ from .views import compute_snapshot_dependencies
 logger = logging.getLogger(__name__)
 
 Interval = tuple[int, int]
+
+
+def _merge_contiguous(intervals: list[Interval]) -> list[Interval]:
+    """Join intervals that follow one another without a gap."""
+    merged: list[Interval] = []
+    for start, end in sorted(intervals):
+        if merged and merged[-1][1] == start:
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
 
 
 class TaskGraphBuilder:
@@ -49,10 +61,9 @@ class TaskGraphBuilder:
         clear_interval_caches()
         reset_state_sync(self._ctx)
 
-        if not environment_exists(self._ctx, self._environment):
-            raise EnvironmentNotFoundError(
-                f"Environment '{self._environment}' does not exist in SQLMesh state."
-            )
+        not_ready = environment_readiness(self._ctx, self._environment)
+        if not_ready:
+            raise EnvironmentNotReadyError(not_ready)
 
         results = check_intervals_for_environment(self._ctx, self._environment)
 
@@ -86,6 +97,14 @@ class TaskGraphBuilder:
                 intervals = runnable
             if not intervals:
                 continue
+
+            # One task per interval only where intervals are independent.
+            # Otherwise one task per unbroken stretch of due intervals, and
+            # SQLMesh decides how to process it (a single rebuild for a full
+            # refresh; in order, by batch size, for a model that reads its
+            # own past).
+            if not fills_intervals_independently(snapshot):
+                intervals = _merge_contiguous(intervals)
 
             raw[name] = intervals
             logger.info(f"Found {len(intervals)} missing intervals for {snapshot.name}")

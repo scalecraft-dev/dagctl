@@ -109,6 +109,7 @@ def run_worker(
             "duration_ms": result.duration_ms,
             "rows_processed": result.rows_processed,
             "bytes_processed": result.bytes_processed,
+            "superseded": result.superseded,
         }
         print(f"{_RESULT_PREFIX}{json.dumps(result_dict)}")
         sys.stdout.flush()

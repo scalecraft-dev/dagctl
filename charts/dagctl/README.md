@@ -11,9 +11,8 @@ Runs one project on Kubernetes with the dagctl executor:
 - the service accounts, the Role the scheduler needs to manage Jobs, and a
   volume for the scheduler's state file.
 
-It does not plan or apply changes to an environment. Apply plans with your
-existing process (for SQLMesh, `sqlmesh plan`), then roll out the matching
-image.
+Optionally, an **apply** Job (`dagctl apply`) makes the environment match the
+project in each new image; see "Applying changes" below.
 
 ## Install
 
@@ -41,6 +40,30 @@ helm install demo ./charts/dagctl \
 ```
 
 `image.repository`, `image.tag` and `project.environment` are required.
+
+## Applying changes
+
+The scheduler only fills what the environment already defines. New, changed
+and removed models reach the environment through a plan. Two ways:
+
+- **In your own pipeline.** Run `dagctl apply --environment prod` (or
+  `sqlmesh plan`) wherever you review and release changes. Leave
+  `apply.enabled` off.
+- **From the cluster, on deploy.** Set `apply.enabled: true`. A Job runs
+  `dagctl apply` once for each new image (or other change to its settings)
+  and does nothing when the environment already matches. Deploying an image
+  then deploys its models, so the review belongs in front of whatever
+  changes `image.tag`. The Job's name follows its content, which is what
+  makes it run again for a new image and not on an unrelated upgrade.
+
+Either way the scheduler keeps running: it takes the models and their order
+from the environment, waits while a change is being made live, and plans
+again once it is. The scheduler also waits, without failing, when no plan has
+been applied yet.
+
+By default the apply fills new and changed models itself before making them
+live. With `apply.skipBackfill: true` it makes them live empty and the
+scheduler fills them with its Jobs; readers see empty tables until then.
 
 ## Credentials
 

@@ -1,0 +1,5 @@
+# The test project with one model changed and one added, to exercise
+# deploying a new image through `dagctl apply`.
+ARG PROJECT_IMAGE=dagctl-e2e-project:e2e
+FROM ${PROJECT_IMAGE}
+COPY --chown=1000:1000 project_v2/ /app/project/

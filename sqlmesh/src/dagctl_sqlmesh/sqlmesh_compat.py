@@ -34,11 +34,14 @@ def is_execution_failure(result) -> bool:
     return result.is_failure
 
 
-def environment_exists(ctx: Context, environment: str) -> bool:
-    """Whether the environment is in state. False for a state store that has
-    never been initialised (no plan has ever been applied)."""
+def environment_readiness(ctx: Context, environment: str) -> str | None:
+    """Why the environment cannot be scheduled against, or None if it can.
+
+    A state store that has never been initialised (no plan has ever been
+    applied) counts as the environment not existing.
+    """
     try:
-        return ctx.state_sync.get_environment(environment) is not None
+        env = ctx.state_sync.get_environment(environment)
     except Exception:
         try:
             initialised = bool(ctx.state_sync.get_versions(validate=False).schema_version)
@@ -46,7 +49,12 @@ def environment_exists(ctx: Context, environment: str) -> bool:
             initialised = True
         if initialised:
             raise
-        return False
+        env = None
+    if env is None:
+        return f"Environment '{environment}' does not exist in SQLMesh state."
+    if not env.finalized_ts:
+        return f"Environment '{environment}' is being changed by a plan."
+    return None
 
 
 def snapshot_version(snapshot) -> str:
@@ -78,6 +86,17 @@ def model_start_ms(snapshot) -> int | None:
     """
     start = snapshot.node.start
     return to_timestamp(start) if start else None
+
+
+def fills_intervals_independently(snapshot) -> bool:
+    """Whether each interval of the model can be filled on its own, in any order.
+
+    True only for time-partitioned incremental models that do not read their
+    own earlier output. Everything else is one piece of work however many
+    intervals are due: a full refresh rebuilds the whole table once, and a
+    model that depends on its past must process its intervals in order.
+    """
+    return bool(snapshot.is_incremental_by_time_range and not snapshot.depends_on_past)
 
 
 def allows_partial_intervals(snapshot) -> bool:

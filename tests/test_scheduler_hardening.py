@@ -11,7 +11,7 @@ from click.testing import CliRunner
 from dagctl._state.sqlite import SQLiteBackend
 from dagctl.cli import cli
 from dagctl.config import ConfigError, ExecutorConfig, validate_dispatch
-from dagctl.executor import EnvironmentNotFoundError
+from dagctl.executor import EnvironmentNotReadyError
 from dagctl.models import IntervalTask, TaskResult, TaskState, make_task_id
 from dagctl.runner import Runner
 from dagctl.scheduler import DependencyScheduler
@@ -44,7 +44,7 @@ class Project:
 
     def check_intervals(self, project_path, environment):
         if self.missing_environment:
-            raise EnvironmentNotFoundError("Environment 'prod' does not exist in SQLMesh state.")
+            raise EnvironmentNotReadyError("Environment 'prod' does not exist in SQLMesh state.")
         return [
             t for t in self.tasks if (t.model_fqn, t.interval_start_ms) not in self.done
         ]
@@ -386,14 +386,14 @@ class TestMissingEnvironment:
         project.missing_environment = True
         runner = _runner(backend, project, daemon=False)
 
-        with pytest.raises(EnvironmentNotFoundError):
+        with pytest.raises(EnvironmentNotReadyError):
             runner.run_once()
 
     @pytest.mark.parametrize("flag", ["--once", "--dry-run"])
     def test_cli_reports_it_as_an_error_with_what_to_do(self, tmp_path, flag):
         class NoEnvironment:
             def check_intervals(self, project_path, environment):
-                raise EnvironmentNotFoundError(
+                raise EnvironmentNotReadyError(
                     "Environment 'prod' does not exist in SQLMesh state."
                 )
 
@@ -482,3 +482,131 @@ def test_failed_task_without_pod_logs_still_shows_why_it_failed(capsys):
 
     out = capsys.readouterr().out
     assert "HTTP 422" in out
+
+
+# ---------------------------------------------------------------------------
+# A plan changes the environment while a run is in progress
+# ---------------------------------------------------------------------------
+
+
+class Overtaken(Project):
+    """The first task executed reports that the environment changed under it."""
+
+    def __init__(self, tasks):
+        super().__init__(tasks)
+        self.overtake_next = True
+
+    def execute(self, task, project_path, environment):
+        if self.overtake_next:
+            self.overtake_next = False
+            self.executed.append(task.model_fqn)
+            return TaskResult(
+                task_id=task.task_id, status="failed", superseded=True,
+                error_message="Environment 'prod' was modified during execution",
+            )
+        return super().execute(task, project_path, environment)
+
+
+class TestRunOvertakenByAPlan:
+    def _tasks(self):
+        return [_task("a"), _task("b"), _task("c")]
+
+    @pytest.mark.parametrize("mode", ["in-process", "k8s"])
+    def test_nothing_more_is_started_from_a_run_planned_against_the_old_environment(
+        self, backend, mode
+    ):
+        project, events = Overtaken(self._tasks()), Events()
+        runner = _runner(
+            backend, project, events=events, max_retries=3, dispatch_mode=mode,
+            max_concurrent_jobs=1,
+        )
+        runner.enable()
+
+        result = runner.run_once_k8s() if mode == "k8s" else runner.run_once()
+
+        assert result.status == "superseded"
+        assert result.summary.get("failed") == 1
+        assert result.summary.get("pending", 0) >= 1, "the rest of the stale run was started"
+        assert len(project.executed) < 3
+        (completed,) = events.of("run.completed")
+        assert completed.data.status == "superseded"
+
+    def test_overtaken_task_is_not_retried_inside_the_stale_run(self, backend):
+        project, events = Overtaken([_task("a")]), Events()
+        runner = _runner(backend, project, events=events, max_retries=3)
+
+        runner.run_once()
+
+        assert project.executed == ["a"]
+        assert events.of("task.retrying") == []
+
+    def test_being_overtaken_does_not_count_towards_failure_backoff(self, backend):
+        project = Overtaken(self._tasks())
+        runner = _runner(backend, project, failure_backoff_seconds=300)
+
+        assert runner.run_once().status == "superseded"
+        second = runner.run_once()
+
+        assert second.status == "completed"
+        assert sorted(set(project.executed)) == ["a", "b", "c"]
+
+    def test_daemon_plans_again_straight_away_instead_of_waiting_a_poll_interval(self, backend):
+        import threading
+        import time as _time
+
+        project = Overtaken(self._tasks())
+        runner = _runner(backend, project, poll_interval_seconds=300)
+        runner._config.health_port = 0  # any free port
+        checks: list[float] = []
+        original = project.check_intervals
+
+        def check(project_path, environment):
+            checks.append(_time.monotonic())
+            tasks = original(project_path, environment)
+            if len(checks) >= 2 and not tasks:
+                runner._running.clear()
+            return tasks
+
+        project.check_intervals = check
+        thread = threading.Thread(target=runner.run, daemon=True)
+        with mock.patch("dagctl.runner.signal.signal"):
+            thread.start()
+            thread.join(30)
+            runner._running.clear()
+            thread.join(5)
+
+        assert len(checks) >= 2, "the daemon did not plan again"
+        assert checks[1] - checks[0] < 20, "it waited a poll interval before planning again"
+        assert sorted(set(project.executed)) == ["a", "b", "c"]
+
+
+def test_worker_reports_and_the_scheduler_reads_the_superseded_flag(capsys):
+    from dagctl._result_parser import parse_results
+    from dagctl.worker import run_worker
+
+    class OvertakenExecutor:
+        def execute(self, task, project_path, environment):
+            return TaskResult(task_id=task.task_id, status="failed", superseded=True)
+
+    tasks_json = (
+        '[{"task_id": "t1", "model_fqn": "m", "interval_start_ms": 0, "interval_end_ms": 1}]'
+    )
+    assert run_worker(OvertakenExecutor(), tasks_json=tasks_json) == 1
+
+    results = parse_results(capsys.readouterr().out.splitlines())
+    assert results["t1"].superseded is True
+
+
+def test_results_from_workers_without_the_flag_are_not_superseded():
+    from dagctl._result_parser import parse_results
+
+    results = parse_results(['DAGCTL_RESULT:{"task_id": "t1", "status": "failed"}'])
+
+    assert results["t1"].superseded is False
+
+
+def test_run_whose_last_task_was_overtaken_is_superseded_not_failed(backend):
+    project = Overtaken([_task("only")])
+    runner = _runner(backend, project)
+
+    assert runner.run_once().status == "superseded"

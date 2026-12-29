@@ -127,6 +127,29 @@ worker:
     # e.g. iam.gke.io/gcp-service-account or eks.amazonaws.com/role-arn
     annotations: {}
 
+# Apply the project's pending changes to the environment from inside the
+# cluster (`dagctl apply`). A Job runs once for each new image, or any other
+# change to its own settings, and does nothing when the environment already
+# matches the project. Runs with the worker service account.
+#
+# Off by default, because turning it on means that deploying an image deploys
+# its models: put your review in front of whatever changes image.tag.
+apply:
+  enabled: false
+  # Leave filling new and changed models to the scheduler's Jobs instead of
+  # doing it inside the apply Job. Until they are filled, the environment
+  # points at the new, still empty, tables.
+  skipBackfill: false
+  # Do not run the project's unit tests before applying.
+  skipTests: false
+  activeDeadlineSeconds: 14400
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+
 # Removes expired environments and unreferenced tables. Runs with the worker
 # service account.
 janitor:

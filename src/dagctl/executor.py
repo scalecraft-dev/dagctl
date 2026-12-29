@@ -33,11 +33,32 @@ class SupportsJanitor(Protocol):
         ...
 
 
-class EnvironmentNotFoundError(Exception):
-    """The target environment does not exist yet (no plan has been applied).
+@runtime_checkable
+class SupportsApply(Protocol):
+    """Optional executor capability: apply the project's changes to an environment."""
 
-    Raised by an executor's check_intervals. The daemon waits and checks
-    again; a one-off run reports it as an error.
+    def apply(
+        self,
+        project_path: str,
+        environment: str,
+        *,
+        skip_backfill: bool = False,
+        skip_tests: bool = False,
+    ) -> str:
+        """Make the environment match the project, without prompting.
+
+        Does nothing if they already match. Returns a one-line summary of
+        what was done. Must raise if the change could not be applied.
+        """
+        ...
+
+
+class EnvironmentNotReadyError(Exception):
+    """The target environment cannot be scheduled against right now.
+
+    Either it does not exist yet (no plan has been applied), or a plan is in
+    the middle of changing it. Raised by an executor's check_intervals. The
+    daemon waits and checks again; a one-off run reports it as an error.
     """
 
 

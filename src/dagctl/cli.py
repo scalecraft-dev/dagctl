@@ -1,6 +1,7 @@
 import click
 
 from . import __version__
+from ._cmd_apply import apply
 from ._cmd_janitor import janitor
 from ._cmd_logs import logs
 from ._cmd_run import run
@@ -26,6 +27,7 @@ cli.add_command(worker)
 cli.add_command(status)
 cli.add_command(logs)
 cli.add_command(janitor)
+cli.add_command(apply)
 
 
 # ---------------------------------------------------------------------------

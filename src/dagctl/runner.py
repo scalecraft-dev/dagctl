@@ -11,7 +11,7 @@ from uuid import uuid4
 from .config import ExecutorConfig
 from .dispatcher import Dispatcher, DispatchRejectedError, InProcessDispatcher, batch_tasks
 from .events import Event, EventData, EventHandler, RunEventData, StaleEventData, TaskEventData
-from .executor import EnvironmentNotFoundError, Executor
+from .executor import EnvironmentNotReadyError, Executor
 from .models import IntervalTask, RunResult, TaskResult, TaskState, make_task_id
 from .scheduler import DependencyScheduler
 
@@ -74,6 +74,10 @@ class Runner:
         # the daemon backs off and waits.
         self._daemon = False
         self._last_pruned_at: float | None = None
+        # Set when a task reports that the environment changed underneath it.
+        # The rest of the run was planned against the old environment, so
+        # nothing more is started from it.
+        self._run_superseded = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -176,6 +180,8 @@ class Runner:
                         ),
                     )
                 else:
+                    if result.superseded:
+                        self._run_superseded = True
                     retried = self._scheduler.mark_failed(run_id, task.task_id, result)
                     if retried:
                         self._emit(
@@ -216,6 +222,9 @@ class Runner:
             if self._scheduler.is_run_complete(run_id):
                 break
 
+            if self._run_superseded:
+                return self._finish_blocked_run(run_id, start_time)
+
             # Only check for deadlock when no tasks were dispatched this iteration.
             # If we dispatched tasks, loop back immediately — more may have unlocked.
             # Deadlock is: nothing running AND something pending AND nothing runnable
@@ -227,7 +236,12 @@ class Runner:
         duration_ms = int((time.monotonic() - start_time) * 1000)
         summary = self._scheduler.get_run_summary(run_id)
         summary_dict = {k.value: v for k, v in summary.items()}
-        status = "failed" if self._scheduler.has_failures(run_id) else "completed"
+        if self._run_superseded:
+            status = "superseded"
+        elif self._scheduler.has_failures(run_id):
+            status = "failed"
+        else:
+            status = "completed"
 
         self._emit(
             event_type="run.completed",
@@ -336,6 +350,8 @@ class Runner:
 
                 with self._in_flight_lock:
                     nothing_in_flight = not self._in_flight
+                if nothing_in_flight and self._run_superseded:
+                    return self._finish_blocked_run(run_id, start_time)
                 if nothing_in_flight:
                     peek = self._scheduler.find_runnable_tasks(run_id, limit=1)
                     if not peek and self._scheduler.is_deadlocked(run_id):
@@ -343,6 +359,8 @@ class Runner:
 
                 with self._in_flight_lock:
                     available_slots = self._config.max_concurrent_jobs - len(self._in_flight)
+                if self._run_superseded:
+                    available_slots = 0  # let what is running finish; start nothing new
                 if available_slots > 0:
                     candidates = self._scheduler.find_runnable_tasks(
                         run_id,
@@ -425,7 +443,9 @@ class Runner:
         duration_ms = int((time.monotonic() - start_time) * 1000)
         summary = self._scheduler.get_run_summary(run_id)
         summary_dict = {k.value: v for k, v in summary.items()}
-        if not self._scheduler.is_run_complete(run_id):
+        if self._run_superseded:
+            status = "superseded"
+        elif not self._scheduler.is_run_complete(run_id):
             # Stopped part-way: tasks are still pending or running.
             status = "interrupted"
         elif self._scheduler.has_failures(run_id):
@@ -500,6 +520,11 @@ class Runner:
 
                 if not self._running.is_set():
                     break
+                if result.status == "superseded":
+                    # Plan again straight away, against the new environment.
+                    logger.info("Environment changed during the run; planning again")
+                    self._interruptible_sleep(2)
+                    continue
                 logger.info(
                     "Run result: %s. Sleeping %ds",
                     result.status,
@@ -552,6 +577,8 @@ class Runner:
                         ),
                     )
             else:
+                if result.superseded:
+                    self._run_superseded = True
                 retried = self._scheduler.mark_failed(run_id, task.task_id, result)
                 if retried is True:
                     self._emit(
@@ -673,13 +700,14 @@ class Runner:
                 duration_ms=int((time.monotonic() - start_time) * 1000),
             )
 
+        self._run_superseded = False
         self._prune_history()
         self._touch_liveness()
         try:
             tasks = self._executor.check_intervals(
                 self._config.project_path, self._config.environment
             )
-        except EnvironmentNotFoundError as exc:
+        except EnvironmentNotReadyError as exc:
             if not self._daemon:
                 raise
             logger.warning("%s Waiting for a plan to be applied.", exc)
@@ -788,16 +816,24 @@ class Runner:
                         deleted, self._config.history_retention_days)
 
     def _finish_blocked_run(self, run_id: str, start_time: float) -> RunResult:
-        """End a run in which nothing more can start.
+        """End a run in which nothing more can or should start.
 
         That is nearly always because a task failed and the rest depend on
-        it: report it as failed. "deadlocked" is kept for the case with no
-        failure, which would mean a broken dependency graph.
+        it: report it as failed. "superseded" means a plan replaced the
+        environment the run was planned against. "deadlocked" is kept for the
+        case with neither, which would mean a broken dependency graph.
         """
         duration_ms = int((time.monotonic() - start_time) * 1000)
         summary = self._scheduler.get_run_summary(run_id)
         summary_dict = {k.value: v for k, v in summary.items()}
-        status = "failed" if self._scheduler.has_failures(run_id) else "deadlocked"
+        if self._run_superseded:
+            # A plan changed the environment mid-run. Not a failure of the
+            # work: the next cycle plans against the new environment.
+            status = "superseded"
+        elif self._scheduler.has_failures(run_id):
+            status = "failed"
+        else:
+            status = "deadlocked"
         self._emit(
             event_type="run.completed",
             run_id=run_id,

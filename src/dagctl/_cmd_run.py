@@ -102,7 +102,7 @@ def run(
     from ._event_handlers import ConsoleEventHandler, JSONEventHandler
     from ._render import render_dry_run
     from .config import ConfigError, build_config
-    from .executor import EnvironmentNotFoundError, ExecutorError, resolve_executor
+    from .executor import EnvironmentNotReadyError, ExecutorError, resolve_executor
     from .runtime import build_dispatcher, run_pipeline
 
     db_path = Path(state_db) if state_db else Path(project_path) / ".dagctl" / "state.db"
@@ -142,7 +142,7 @@ def run(
     if dry_run:
         try:
             render_dry_run(executor_cls().check_intervals(project_path, environment))
-        except EnvironmentNotFoundError as e:
+        except EnvironmentNotReadyError as e:
             raise click.ClickException(str(e) + no_environment_hint)
         return
 
@@ -155,7 +155,7 @@ def run(
 
     try:
         result = run_pipeline(config, executor_cls, dispatcher, once=once)
-    except EnvironmentNotFoundError as e:
+    except EnvironmentNotReadyError as e:
         # Only a one-off run gets here; the daemon waits for the environment.
         raise click.ClickException(str(e) + no_environment_hint)
     if once and result is not None and result.status == "idle":

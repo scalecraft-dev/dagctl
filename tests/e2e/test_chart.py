@@ -9,20 +9,23 @@ accounts, and the workers run the models.
 The scenario is one story told in order, so the tests depend on each other:
 
 1. install before any plan exists: the scheduler waits, without crashing
-2. apply the first plan, with one model set to sleep and one set to fail
+2. turn on the chart's apply Job, which creates the environment unfilled,
+   with one model set to sleep and one set to fail
 3. restart the scheduler while the sleeping model's Job is running
 4. everything that can run does, in dependency order, exactly once
 5. the failing model reports the database error, blocks what depends on it,
    and is backed off instead of being retried on every cycle
 6. clearing the failure lets the rest finish, after which nothing is dispatched
 7. the janitor CronJob and the status and logs commands work in the cluster
+8. deploying a second image with a changed and an added model applies them
 
 Requires a disposable cluster and the project image loaded into it:
 
     make e2e-up e2e-images test-e2e-chart
 
-or set DAGCTL_E2E_KUBECONFIG (and optionally DAGCTL_E2E_IMAGE) yourself. The
-test only ever talks to the cluster in that kubeconfig file.
+or set DAGCTL_E2E_KUBECONFIG (and optionally DAGCTL_E2E_IMAGE and
+DAGCTL_E2E_IMAGE_V2) yourself. The test only ever talks to the cluster in
+that kubeconfig file.
 """
 
 import json
@@ -38,6 +41,7 @@ import pytest
 
 KUBECONFIG = os.environ.get("DAGCTL_E2E_KUBECONFIG", "")
 IMAGE = os.environ.get("DAGCTL_E2E_IMAGE", "dagctl-e2e-project:e2e")
+IMAGE_V2 = os.environ.get("DAGCTL_E2E_IMAGE_V2", "dagctl-e2e-project:e2e-v2")
 NAMESPACE = os.environ.get("DAGCTL_E2E_NAMESPACE", "dagctl-e2e")
 RELEASE = "demo"
 SCHEDULER = f"deploy/{RELEASE}-dagctl"
@@ -212,54 +216,34 @@ def scheduler_pods() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _apply_initial_plan() -> None:
-    """Create the prod environment without backfilling, so that the scheduler
-    has everything to fill."""
-    job = {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {"name": "e2e-first-plan"},
-        "spec": {
-            "backoffLimit": 0,
-            "template": {
-                "spec": {
-                    "restartPolicy": "Never",
-                    "containers": [
-                        {
-                            "name": "plan",
-                            "image": IMAGE,
-                            "imagePullPolicy": "Never",
-                            "command": [
-                                "sqlmesh", "-p", "/app/project", "plan", "prod",
-                                "--no-prompts", "--auto-apply", "--skip-backfill",
-                            ],
-                            "env": [
-                                {"name": "E2E_PGHOST", "value": "postgres"},
-                                {
-                                    "name": "E2E_PGPASSWORD",
-                                    "valueFrom": {
-                                        "secretKeyRef": {"name": "e2e-postgres", "key": "password"}
-                                    },
-                                },
-                            ],
-                        }
-                    ],
-                }
-            },
-        },
-    }
-    kubectl("apply", "-f", "-", stdin=json.dumps(job))
-    result = _run(
-        [
-            "kubectl", "--kubeconfig", KUBECONFIG, "-n", NAMESPACE, "wait",
-            "--for=condition=complete", "job/e2e-first-plan", "--timeout=240s",
-        ],
-        check=False,
-        timeout=300,
+def apply_jobs() -> list[dict]:
+    raw = json.loads(
+        kubectl("get", "jobs", "-l", "app.kubernetes.io/component=apply", "-o", "json")
     )
-    if result.returncode != 0:
-        logs = kubectl("logs", "job/e2e-first-plan", "--tail=60", check=False)
-        raise AssertionError(f"first plan did not complete:\n{logs}")
+    return sorted(raw["items"], key=lambda j: j["metadata"]["creationTimestamp"])
+
+
+def _wait_for_apply_job(not_named: set[str] = frozenset()) -> tuple[str, str]:
+    """Wait for the release's (new) apply Job to finish; return its name and log."""
+
+    def finished():
+        for job in apply_jobs():
+            name = job["metadata"]["name"]
+            if name in not_named:
+                continue
+            conditions = {
+                c["type"] for c in (job.get("status") or {}).get("conditions", [])
+                if c.get("status") == "True"
+            }
+            if "Failed" in conditions:
+                logs = kubectl("logs", f"job/{name}", "--tail=80", check=False)
+                raise RuntimeError(f"apply Job {name} failed:\n{logs}")
+            if "Complete" in conditions:
+                return name
+        return None
+
+    name = wait_for(finished, timeout=420, what="the apply Job to complete")
+    return name, kubectl("logs", f"job/{name}", "--tail=-1", check=False)
 
 
 @pytest.fixture(scope="module")
@@ -321,8 +305,22 @@ def test_scheduler_waits_calmly_while_the_environment_does_not_exist(release):
     assert worker_jobs() == []
 
 
-def test_scheduler_dispatches_real_work_once_a_plan_is_applied(release):
-    _apply_initial_plan()
+def test_scheduler_dispatches_real_work_once_the_apply_job_has_created_the_environment(
+    release,
+):
+    helm(
+        "upgrade", RELEASE, str(CHART), "--reuse-values",
+        "--set", "apply.enabled=true", "--set", "apply.skipBackfill=true",
+        timeout=300,
+    )
+    name, logs = _wait_for_apply_job()
+    release["first_apply_job"] = name
+    assert "Applied to 'prod': 10 added, 0 modified, 0 removed." in logs
+
+    (pod,) = scheduler_pods()
+    assert pod["status"]["containerStatuses"][0]["restartCount"] == 0, (
+        "turning the apply Job on must not restart the scheduler"
+    )
 
     slow = wait_for(
         lambda: (j := _slow_job()) and j["state"] == "active" and j,
@@ -383,7 +381,7 @@ def test_rollout_leaves_the_running_job_alone_and_the_new_scheduler_waits_for_it
 def test_everything_that_can_run_is_filled_correctly(release):
     def filled():
         return (
-            scalar("SELECT count(*) FROM e2e.summary") == 1
+            psql("SELECT days FROM e2e.summary") == [["2"]]
             and scalar("SELECT count(*) FROM e2e.slow") == 1
             and scalar("SELECT count(*) FROM e2e.events_daily") == 2
             and scalar("SELECT count(*) FROM e2e.user_latest") == 3
@@ -543,6 +541,55 @@ def test_status_and_logs_commands_work_inside_the_scheduler_pod_without_flags(re
 
     logs = kubectl("exec", SCHEDULER, "--", "dagctl", "logs", "--latest")
     assert "DAGCTL_RESULT:" in logs, "worker pod logs were not retrieved"
+
+
+def test_deploying_a_new_image_applies_its_changes_and_the_scheduler_follows(release):
+    repository, _, tag = IMAGE_V2.rpartition(":")
+    jobs_before = worker_jobs()
+    events_before = len(scheduler_events())
+
+    helm(
+        "upgrade", RELEASE, str(CHART), "--reuse-values",
+        "--set-string", f"image.repository={repository}",
+        "--set-string", f"image.tag={tag}",
+        "--set", "apply.skipBackfill=false",
+        timeout=300,
+    )
+    name, logs = _wait_for_apply_job(not_named={release["first_apply_job"]})
+    assert "Applied to 'prod': 1 added, 1 modified, 0 removed." in logs
+    assert [j["metadata"]["name"] for j in apply_jobs()] == [name], (
+        "the previous image's apply Job should have been removed"
+    )
+
+    # The changed model has its new column, the added model exists and is filled.
+    assert psql("SELECT days, minutes, label FROM e2e.summary") == [["2", "2880", "v2"]]
+    assert psql("SELECT days_times_ten FROM e2e.added_in_v2") == [["20"]]
+
+    kubectl("rollout", "status", SCHEDULER, "--timeout=180s", timeout=240)
+    (pod,) = scheduler_pods()
+    assert pod["spec"]["containers"][0]["image"] == IMAGE_V2
+
+    # Give the new scheduler a few cycles against the new environment: it must
+    # not fail, and must not run again what was already complete.
+    time.sleep(40)
+    del events_before  # the new pod has its own log
+    statuses = [
+        e["data"]["status"] for e in scheduler_events() if e["event_type"] == "run.completed"
+    ]
+    assert "failed" not in statuses and "deadlocked" not in statuses, statuses
+
+    done_before = {
+        (j["model"], *iv)
+        for j in jobs_before if j["state"] == "succeeded" for iv in j["intervals"]
+    }
+    for job in worker_jobs()[len(jobs_before):]:
+        if job["model"] in ("summary", "added_in_v2"):
+            continue  # new versions: theirs to fill if the plan left anything
+        repeated = [iv for iv in job["intervals"] if (job["model"], *iv) in done_before]
+        assert not repeated, f"{job['name']} re-ran completed work for {job['model']}"
+
+    assert scalar("SELECT count(*) FROM e2e.events_hourly") % 60 == 0
+    assert psql("SELECT minutes FROM e2e.events_daily ORDER BY day_ts")[:2] == [["1440"], ["1440"]]
 
 
 def test_kubernetes_never_had_to_restart_the_scheduler(release):

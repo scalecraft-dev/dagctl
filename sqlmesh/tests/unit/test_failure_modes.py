@@ -120,6 +120,7 @@ class TestEnvironmentChangedDuringRun:
             result = executor.execute(task, simple_project_with_gaps, "prod")
 
         assert result.status == "failed"
+        assert result.superseded
         assert "modified during execution" in result.error_message
         assert result.duration_ms is not None
 
@@ -165,6 +166,7 @@ class TestNothingToRun:
             result = executor.execute(task, simple_project_with_gaps, "prod")
 
         assert result.status == "failed"
+        assert not result.superseded
         assert "still missing" in result.error_message
 
     def test_nothing_run_because_someone_else_filled_it_is_a_success(

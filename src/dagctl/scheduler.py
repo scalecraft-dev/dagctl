@@ -45,6 +45,9 @@ class DependencyScheduler:
                 task_id,
             )
             return None
+        if result.superseded:
+            # The run's plan is out of date; retrying inside it would use it.
+            return False
         return self._backend.retry(run_id, task_id)
 
     def is_run_complete(self, run_id: str) -> bool:

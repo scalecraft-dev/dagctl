@@ -241,6 +241,47 @@ tasks, and (optionally) uses leader election so multiple daemon replicas
 coordinate. Requires `pip install 'dagctl[k8s]'` and `namespace`, `image`, and
 `service_account` set in `dagctl.yaml` (or via flags).
 
+### Applying changes
+
+`dagctl run` only fills what the environment already defines. Changes to the
+project (new, changed or removed models) reach an environment through a plan:
+
+```bash
+dagctl apply --environment prod
+```
+
+It compares the project with the environment and, if they differ, applies the
+difference without prompting: new and changed models are created, filled, and
+then made live. If nothing differs it does nothing; intervals that are merely
+due are left to the scheduler. The project's unit tests run first
+(`--skip-tests` to skip them). With `--skip-backfill`, new and changed models
+are made live empty and the scheduler fills them with its own Jobs; until
+then, anything reading the environment sees the empty tables.
+
+It is the non-interactive step for a deployment pipeline. Put the review or
+approval you need in front of the pipeline that runs it.
+
+It can run while the scheduler is running:
+
+- While the change is being made live, the scheduler reports
+  `waiting_for_environment` and plans nothing.
+- A task that was running at that moment stops, is recorded as overtaken (it
+  does not count as a failure, and is not retried within its run), and its
+  run ends as `superseded`. The scheduler then plans again at once, against
+  the new environment.
+- The scheduler and workers take the models to run, and their order, from the
+  environment, not from the project files in their image. An image that is
+  older or newer than the applied plan runs the applied plan.
+
+### Task granularity
+
+A time-partitioned incremental model gets one task per due interval, so its
+intervals can be filled in parallel and tracked separately. Every other kind
+(full refresh, seed, unique key, slowly changing dimensions, and any model
+that reads its own earlier output) gets one task for each unbroken stretch of
+due intervals: a full refresh is rebuilt once however many intervals are due,
+and SQLMesh processes order-dependent models in order.
+
 ### Failing work
 
 A task that fails is retried up to `execution.max_retries` times within the

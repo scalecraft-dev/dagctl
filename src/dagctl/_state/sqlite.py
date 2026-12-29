@@ -37,7 +37,8 @@ class SQLiteBackend:
                 error_message    TEXT,
                 heartbeat_at     TEXT,
                 version          TEXT NOT NULL DEFAULT '',
-                created_at       TEXT
+                created_at       TEXT,
+                superseded       INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -69,6 +70,10 @@ class SQLiteBackend:
         if "version" not in columns:
             self._conn.execute(
                 "ALTER TABLE interval_tasks ADD COLUMN version TEXT NOT NULL DEFAULT ''"
+            )
+        if "superseded" not in columns:
+            self._conn.execute(
+                "ALTER TABLE interval_tasks ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0"
             )
         if "created_at" not in columns:
             self._conn.execute("ALTER TABLE interval_tasks ADD COLUMN created_at TEXT")
@@ -225,6 +230,7 @@ class SQLiteBackend:
         result: TaskResult | None = None,
     ) -> bool:
         error_message = result.error_message if result else None
+        superseded = 1 if (result and result.superseded) else 0
 
         with self._lock:
             try:
@@ -233,10 +239,11 @@ class SQLiteBackend:
                     cur = self._conn.execute(
                         """
                         UPDATE interval_tasks
-                        SET state = ?, error_message = ?, completed_at = datetime('now')
+                        SET state = ?, error_message = ?, completed_at = datetime('now'),
+                            superseded = ?
                         WHERE task_id = ? AND state = ?
                         """,
-                        (to_state.value, error_message, task_id, from_state.value),
+                        (to_state.value, error_message, superseded, task_id, from_state.value),
                     )
                 else:
                     cur = self._conn.execute(
@@ -497,7 +504,8 @@ class SQLiteBackend:
         Keyed by (model_fqn, version, interval_start_ms, interval_end_ms);
         the value is (number of failed runs in the window, time of the last
         one as epoch seconds). A task only stays in the failed state once its
-        in-run retries are used up, so each counted row is one run.
+        in-run retries are used up, so each counted row is one run. Failures
+        caused by the environment changing underneath a task are not counted.
         """
         with self._lock:
             rows = self._conn.execute(
@@ -507,6 +515,7 @@ class SQLiteBackend:
                        MAX(CAST(strftime('%s', completed_at) AS INTEGER)) AS last_failed
                 FROM interval_tasks
                 WHERE state = 'failed'
+                  AND superseded = 0
                   AND completed_at IS NOT NULL
                   AND completed_at >= datetime('now', ?)
                 GROUP BY model_fqn, version, interval_start_ms, interval_end_ms

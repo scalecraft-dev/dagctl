@@ -266,16 +266,16 @@ def _unplanned_project(tmp_path) -> str:
 
 
 def test_project_with_no_plan_applied_reports_a_missing_environment(executor, tmp_path):
-    from dagctl.executor import EnvironmentNotFoundError
+    from dagctl.executor import EnvironmentNotReadyError
 
-    with pytest.raises(EnvironmentNotFoundError, match="'prod' does not exist"):
+    with pytest.raises(EnvironmentNotReadyError, match="'prod' does not exist"):
         executor.check_intervals(_unplanned_project(tmp_path), "prod")
 
 
 def test_unknown_environment_name_reports_a_missing_environment(executor, simple_project):
-    from dagctl.executor import EnvironmentNotFoundError
+    from dagctl.executor import EnvironmentNotReadyError
 
-    with pytest.raises(EnvironmentNotFoundError, match="'staging' does not exist"):
+    with pytest.raises(EnvironmentNotReadyError, match="'staging' does not exist"):
         executor.check_intervals(simple_project, "staging")
 
 
@@ -303,3 +303,108 @@ def test_task_version_changes_when_the_model_definition_does(late_starting_upstr
 
     after = versions()
     assert after["up"] != before["up"], "a changed model must get a new version"
+
+
+# ---------------------------------------------------------------------------
+# One task per interval only where intervals are independent
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def mixed_kinds_project(tmp_path):
+    """Four daily models, three days due each, applied without backfill."""
+    project = tmp_path / "project"
+    (project / "models").mkdir(parents=True)
+    (project / "config.yaml").write_text(
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        f"      database: {project / 'db.duckdb'}\n"
+        "default_gateway: local\nmodel_defaults:\n  dialect: duckdb\n  start: 3 days ago\n"
+    )
+    models = {
+        "partitioned": (
+            "kind INCREMENTAL_BY_TIME_RANGE (time_column ds)",
+            "SELECT @start_ds::DATE AS ds, 1 AS n",
+        ),
+        "rebuilt": ("kind FULL", "SELECT COUNT(*) AS days FROM t.partitioned"),
+        "keyed": (
+            "kind INCREMENTAL_BY_UNIQUE_KEY (unique_key id)",
+            "SELECT 1 AS id, @end_ds::DATE AS seen",
+        ),
+        "running_total": (
+            "kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size 1), "
+            "columns (ds DATE, total INT)",
+            "SELECT @start_ds::DATE AS ds, "
+            "(COALESCE((SELECT MAX(total) FROM t.running_total), 0) + 1)::INT AS total",
+        ),
+    }
+    for name, (kind, query) in models.items():
+        (project / "models" / f"{name}.sql").write_text(
+            f"MODEL (name t.{name}, {kind}, cron '@daily');\n{query}\n"
+        )
+    with sys_path(project):
+        ctx = Context(paths=[str(project)])
+        ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+        ctx.close()
+    return str(project)
+
+
+def _by_model(tasks):
+    grouped = {}
+    for task in tasks:
+        grouped.setdefault(task.model_fqn.split(".")[-1].strip('"'), []).append(task)
+    return {name: sorted(ts, key=lambda t: t.interval_start_ms) for name, ts in grouped.items()}
+
+
+def test_only_independent_intervals_become_separate_tasks(executor, mixed_kinds_project):
+    tasks = _by_model(executor.check_intervals(mixed_kinds_project, "prod"))
+
+    assert len(tasks["partitioned"]) == 3
+    for name in ("rebuilt", "keyed", "running_total"):
+        (task,) = tasks[name]
+        assert task.interval_start_ms == tasks["partitioned"][0].interval_start_ms, name
+        assert task.interval_end_ms == tasks["partitioned"][-1].interval_end_ms, name
+
+
+def test_full_refresh_waits_for_every_interval_it_will_read(executor, mixed_kinds_project):
+    tasks = _by_model(executor.check_intervals(mixed_kinds_project, "prod"))
+
+    assert tasks["rebuilt"][0].dependencies == frozenset(
+        t.task_id for t in tasks["partitioned"]
+    )
+
+
+def test_running_a_merged_task_fills_the_whole_stretch(executor, mixed_kinds_project):
+    def run_all():
+        remaining = executor.check_intervals(mixed_kinds_project, "prod")
+        done: set[str] = set()
+        while remaining:
+            ready = [t for t in remaining if t.dependencies <= done]
+            assert ready, "tasks are waiting on each other"
+            for task in ready:
+                result = executor.execute(task, mixed_kinds_project, "prod")
+                assert result.status == "succeeded", (task.model_fqn, result.error_message)
+                done.add(task.task_id)
+            remaining = [t for t in remaining if t.task_id not in done]
+
+    run_all()
+
+    assert executor.check_intervals(mixed_kinds_project, "prod") == []
+    with sys_path(Path(mixed_kinds_project)):
+        ctx = Context(paths=[mixed_kinds_project])
+    try:
+        assert ctx.engine_adapter.fetchall("SELECT days FROM t.rebuilt") == [(3,)]
+        # processed in order, one day at a time, each reading the one before
+        assert ctx.engine_adapter.fetchall(
+            "SELECT total FROM t.running_total ORDER BY ds"
+        ) == [(1,), (2,), (3,)]
+    finally:
+        ctx.close()
+
+
+def test_merge_keeps_separate_stretches_apart():
+    from dagctl_sqlmesh.graph import _merge_contiguous
+
+    assert _merge_contiguous([(DAY, 2 * DAY), (0, DAY), (3 * DAY, 4 * DAY)]) == [
+        (0, 2 * DAY),
+        (3 * DAY, 4 * DAY),
+    ]

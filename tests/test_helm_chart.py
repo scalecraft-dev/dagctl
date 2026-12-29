@@ -14,6 +14,7 @@ import pytest
 import yaml
 from kubernetes import client as k8s_client
 
+from dagctl._cmd_apply import apply as apply_command
 from dagctl._cmd_janitor import janitor
 from dagctl._cmd_run import run
 from dagctl._config_file import apply_config_to_kwargs
@@ -404,3 +405,89 @@ def test_commands_run_inside_the_scheduler_pod_find_the_project_and_state():
 
     assert env["DAGCTL_PROJECT_PATH"] == "/app/project"
     assert env["DAGCTL_STATE_DB"] == state_arg.split("=", 1)[1]
+
+
+# ---------------------------------------------------------------------------
+# The optional apply Job
+# ---------------------------------------------------------------------------
+
+
+def _apply_job(docs):
+    jobs = [d for d in docs if d["kind"] == "Job"]
+    assert len(jobs) == 1, [d["metadata"]["name"] for d in jobs]
+    return jobs[0]
+
+
+def _apply_job_name(tmp_path, values=None, sets=None) -> str:
+    merged = {"apply": {"enabled": True}}
+    for key, value in (values or {}).items():
+        merged[key] = {**merged.get(key, {}), **value} if isinstance(value, dict) else value
+    return _apply_job(_render(values=merged, sets=sets, tmp_path=tmp_path))["metadata"]["name"]
+
+
+def test_apply_job_is_off_unless_asked_for():
+    assert [d for d in _render() if d["kind"] == "Job"] == []
+
+
+def test_apply_job_runs_the_apply_command_as_the_worker_with_the_shared_pod_settings(tmp_path):
+    values = {**FULL_VALUES, "apply": {"enabled": True}, "project": {"path": str(tmp_path)}}
+    docs = _render(values=values, tmp_path=tmp_path)
+    job = _apply_job(docs)
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+
+    assert container["command"] == ["dagctl", "apply"]
+    params = apply_command.make_context("apply", list(container["args"])).params
+    assert params["environment"] == "prod"
+    assert params["project_path"] == str(tmp_path)
+    assert params["skip_backfill"] is False and params["skip_tests"] is False
+
+    assert pod["serviceAccountName"] == "demo-dagctl-worker"
+    assert pod["restartPolicy"] == "Never"
+    assert job["spec"]["backoffLimit"] == 0
+    assert "ttlSecondsAfterFinished" not in job["spec"], (
+        "a finished apply Job must stay, or the next sync would run it again"
+    )
+    assert container["image"] == "registry.example/project:abc123"
+    assert container["envFrom"] == FULL_VALUES["envFrom"]
+    for entry in FULL_VALUES["env"]:
+        assert entry in container["env"]
+    assert pod["nodeSelector"] == {"pool": "batch"}
+    assert pod["initContainers"] == FULL_VALUES["initContainers"]
+    assert f"{tmp_path}/.cache" in [m["mountPath"] for m in container["volumeMounts"]]
+
+
+def test_apply_job_flags_follow_the_values(tmp_path):
+    docs = _render(
+        values={"apply": {"enabled": True, "skipBackfill": True, "skipTests": True}},
+        sets={"project.path": str(tmp_path)},
+        tmp_path=tmp_path,
+    )
+    args = _apply_job(docs)["spec"]["template"]["spec"]["containers"][0]["args"]
+    params = apply_command.make_context("apply", list(args)).params
+
+    assert params["skip_backfill"] is True and params["skip_tests"] is True
+
+
+def test_apply_job_gets_a_new_name_only_when_something_about_it_changes(tmp_path):
+    base = _apply_job_name(tmp_path)
+
+    assert base.startswith("demo-dagctl-apply-") and len(base) == len("demo-dagctl-apply-") + 10
+    assert _apply_job_name(tmp_path) == base
+    assert _apply_job_name(tmp_path, values={"scheduler": {"pollIntervalSeconds": 5}}) == base
+    assert _apply_job_name(tmp_path, values={"worker": {"maxConcurrentJobs": 9}}) == base
+
+    assert _apply_job_name(tmp_path, sets={"image.tag": "def456"}) != base
+    assert _apply_job_name(tmp_path, values={"apply": {"skipBackfill": True}}) != base
+    assert _apply_job_name(tmp_path, values={"apply": {"activeDeadlineSeconds": 60}}) != base
+    assert _apply_job_name(tmp_path, values={"env": [{"name": "A", "value": "b"}]}) != base
+
+
+def test_apply_job_name_fits_for_the_longest_release_name():
+    cmd = ["helm", "template", "r" * 53, str(CHART), "--set", "apply.enabled=true"]
+    for key, value in REQUIRED.items():
+        cmd += ["--set-string", f"{key}={value}"]
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    job = _apply_job([d for d in yaml.safe_load_all(out) if d])
+
+    assert len(job["metadata"]["name"]) <= 63

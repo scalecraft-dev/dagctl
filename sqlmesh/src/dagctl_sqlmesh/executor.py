@@ -94,12 +94,13 @@ class SQLMeshExecutor:
         def elapsed_ms() -> int:
             return int((time.monotonic() - start_time) * 1000)
 
-        def failed(message: str) -> TaskResult:
+        def failed(message: str, *, superseded: bool = False) -> TaskResult:
             return TaskResult(
                 task_id=task.task_id,
                 status="failed",
                 error_message=message,
                 duration_ms=elapsed_ms(),
+                superseded=superseded,
             )
 
         try:
@@ -109,10 +110,9 @@ class SQLMeshExecutor:
                     f"Environment '{environment}' is being modified. "
                     f"Skipping {task.model_fqn}, will retry next cycle."
                 )
-                return TaskResult(
-                    task_id=task.task_id,
-                    status="failed",
-                    error_message=f"Environment '{environment}' is being modified (not finalized)",
+                return failed(
+                    f"Environment '{environment}' is being modified (not finalized)",
+                    superseded=True,
                 )
 
             end_dt = datetime.fromtimestamp(
@@ -177,7 +177,8 @@ class SQLMeshExecutor:
                 )
                 return failed(
                     f"Environment '{environment}' was modified during execution; "
-                    f"the interval was not completed and will be planned again."
+                    f"the interval was not completed and will be planned again.",
+                    superseded=True,
                 )
 
             return failed(
@@ -193,6 +194,39 @@ class SQLMeshExecutor:
             logger.error(f"Execution failed for {task.model_fqn}: {e}")
             logger.error(traceback.format_exc())
             return failed(str(e))
+
+    def apply(
+        self,
+        project_path: str,
+        environment: str,
+        *,
+        skip_backfill: bool = False,
+        skip_tests: bool = False,
+    ) -> str:
+        """Apply the project's plan to the environment, if there is anything to apply.
+
+        Uses a context of its own with SQLMesh's normal console, so the plan
+        and its progress appear in the output as they would from `sqlmesh plan`.
+        """
+        with sys_path(Path(project_path)):
+            ctx = Context(paths=[project_path])
+        try:
+            plan = ctx.plan_builder(
+                environment, skip_backfill=skip_backfill, skip_tests=skip_tests
+            ).build()
+            if not plan.has_changes:
+                # Due intervals are not a change: filling them is the scheduler's job.
+                return f"No changes: environment '{environment}' already matches the project."
+
+            diff = plan.context_diff
+            ctx.apply(plan)
+            return (
+                f"Applied to '{environment}': {len(diff.added)} added, "
+                f"{len(diff.modified_snapshots)} modified, "
+                f"{len(diff.removed_snapshots)} removed."
+            )
+        finally:
+            ctx.close()
 
     def run_janitor(self, project_path: str) -> None:
         """Drop expired environments and snapshots (execute() always skips this)."""
