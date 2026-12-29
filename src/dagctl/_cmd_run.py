@@ -91,6 +91,12 @@ def run(
     health_port,
 ):
     """Run missing pipeline intervals."""
+    from .cloud.protection import set_target_environment
+
+    # Must happen before the project's config is loaded: a hosted config.py
+    # checks environment protection when it asks for the state connection.
+    set_target_environment(environment)
+
     from ._event_handlers import ConsoleEventHandler, JSONEventHandler
     from ._render import render_dry_run
     from .config import ConfigError, build_config

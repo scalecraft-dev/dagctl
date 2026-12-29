@@ -31,8 +31,9 @@ dagctl's own bookkeeping and is independent of SQLMesh's own state backend.
 ## Installation
 
 ```bash
-# CLI + SQLMesh executor
-pip install dagctl dagctl-sqlmesh
+# CLI + SQLMesh executor, from a checkout of this repository
+# (the executor is not yet released to PyPI)
+pip install -e . -e ./sqlmesh
 
 # Optional extras
 pip install 'dagctl[k8s]'     # Kubernetes dispatch
@@ -257,11 +258,12 @@ JWT when expired:
 ```python
 {
     "type": "postgres",
-    "host": "pg-proxy.dev-us-1.dagctl.internal",
+    "host": "<your dagctl state endpoint>",
     "port": 5432,
     "database": "org_acme_myproject",
     "user": "acme/myproject",
     "password": "<jwt-token>",
+    "sslmode": "require",
 }
 ```
 
@@ -279,7 +281,7 @@ Parameters: `gateway` (optional, defaults to current project), `insecure`
 ## Troubleshooting
 
 **"No dagctl executors installed."** — Install an executor plugin:
-`pip install dagctl-sqlmesh`.
+`pip install ./sqlmesh` from a checkout of this repository.
 
 **"Multiple executors installed."** — Disambiguate with `--executor <name>`.
 

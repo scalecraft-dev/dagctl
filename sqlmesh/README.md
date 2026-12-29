@@ -9,8 +9,10 @@ task with `sqlmesh` bounded to that interval.
 
 ## Install
 
+Not yet released to PyPI. From a checkout of this repository:
+
 ```bash
-pip install dagctl dagctl-sqlmesh
+pip install -e . -e ./sqlmesh
 ```
 
 The plugin registers itself under the `dagctl.executors` entry point, so

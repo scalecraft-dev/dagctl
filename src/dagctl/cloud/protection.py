@@ -7,6 +7,24 @@ import requests
 from .config import DagctlConfig
 
 
+# Environment that the running dagctl command targets. `dagctl run` and
+# `dagctl worker` take the environment as an option (or from DAGCTL_ENVIRONMENT),
+# which the SQLMesh-style positional parsing below cannot see, so those
+# commands record it here before any project config is loaded.
+_target_environment: str | None = None
+
+
+def set_target_environment(environment: str | None) -> None:
+    """Record the environment the current dagctl command runs against.
+
+    The protection check uses it ahead of command-line parsing and ahead of a
+    project's `default_environment`, so a protected environment cannot be
+    reached by naming it in a form the parser does not recognise.
+    """
+    global _target_environment
+    _target_environment = environment or None
+
+
 def _parse_target_environment_from_argv() -> str | None:
     """Parse the target environment from sys.argv for SQLMesh commands.
 
@@ -95,7 +113,10 @@ def check_environment_protection(
     if not org_id:
         raise RuntimeError("No organization ID found. Please re-authenticate.")
 
-    # If environment not explicitly provided, try to parse from command line
+    # If environment not explicitly provided, use the one the running dagctl
+    # command recorded, then try to parse a SQLMesh command line
+    if not environment:
+        environment = _target_environment
     if not environment:
         environment = _parse_target_environment_from_argv()
 

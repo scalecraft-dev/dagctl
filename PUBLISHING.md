@@ -31,7 +31,7 @@ password = pypi-YOUR-TEST-API-TOKEN-HERE
 
 1. **Bump the version in both places.** PyPI refuses to re-upload an existing version, so any change to `README.md` or package metadata needs a new version number.
    - `pyproject.toml`: `version = "X.Y.Z"`
-   - `dagctl/__init__.py`: `__version__ = "X.Y.Z"`
+   - `src/dagctl/__init__.py`: `__version__ = "X.Y.Z"`
 2. **Build.** The README is embedded in the wheel metadata at build time, so always rebuild after editing it. `make build` deletes `dist/` first, so any previously built artifacts are gone.
 
    ```bash

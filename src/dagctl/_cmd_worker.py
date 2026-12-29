@@ -33,8 +33,13 @@ def worker(project_path, environment, executor_name):
       DAGCTL_TASKS='[{"task_id":"t1","model_fqn":"db.m","interval_start_ms":0,"interval_end_ms":1}]'
       dagctl worker --environment dev --project-path .
     """
+    from .cloud.protection import set_target_environment
     from .executor import ExecutorError, resolve_executor
     from .worker import run_worker
+
+    # Must happen before the project's config is loaded: a hosted config.py
+    # checks environment protection when it asks for the state connection.
+    set_target_environment(environment)
 
     try:
         executor_cls = resolve_executor(executor_name)

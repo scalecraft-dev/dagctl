@@ -39,9 +39,9 @@ def resolve_executor(name: str | None) -> type:
     ep_list = list(eps)
     if not ep_list:
         raise ExecutorError(
-            "No dagctl executors installed. Install dagctl-sqlmesh or pass "
-            "--executor explicitly.\n\n"
-            "  pip install dagctl-sqlmesh"
+            "No dagctl executors installed. Install the SQLMesh executor from a "
+            "checkout of https://github.com/scalecraft-dev/dagctl:\n\n"
+            "  pip install ./sqlmesh"
         )
     if len(ep_list) > 1:
         available = ", ".join(ep.name for ep in ep_list)
