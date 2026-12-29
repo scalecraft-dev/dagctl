@@ -27,6 +27,12 @@ def _make_synthetic_task(model_fqn: str) -> IntervalTask:
     )
 
 
+def _model_fqn(ctx, short_name: str) -> str:
+    """Full name of a model in the prod environment (project files are not loaded)."""
+    env = ctx.state_sync.get_environment("prod")
+    return next(str(s.name) for s in env.snapshots if short_name in str(s.name))
+
+
 def _warm_executor(executor, project_path):
     """Ensure executor has a cached context so we can mock ctx.run."""
     executor.get_dag(project_path, "prod")
@@ -36,33 +42,31 @@ def _warm_executor(executor, project_path):
 class TestUnfinalizedEnvironment:
     def test_returns_failed_when_env_not_finalized(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
-        with patch("dagctl_sqlmesh.executor.get_environment_state") as mock_env:
+        with patch("dagctl_sqlmesh.executor.get_environment") as mock_env:
             mock_env.return_value = None
             result = executor.execute(task, simple_project, "prod")
 
         assert result.status == "failed"
+        assert result.superseded
         assert "not finalized" in result.error_message
 
     def test_returns_failed_when_finalized_ts_is_none(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         class FakeEnv:
             finalized_ts = None
 
-        with patch("dagctl_sqlmesh.executor.get_environment_state") as mock_env:
+        with patch("dagctl_sqlmesh.executor.get_environment") as mock_env:
             mock_env.return_value = FakeEnv()
             result = executor.execute(task, simple_project, "prod")
 
         assert result.status == "failed"
+        assert result.superseded
         assert "not finalized" in result.error_message
 
 
@@ -100,36 +104,64 @@ def _recorded_task(ctx) -> IntervalTask:
     )
 
 
+INTERRUPTIONS = [
+    SystemExit(1),
+    UnboundLocalError("local variable 'completion_status' referenced before assignment"),
+]
+
+
+def _apply_a_change(project_path: str) -> None:
+    """Apply a plan that changes a model nothing else reads, giving the
+    environment a new plan id without touching other models."""
+    from pathlib import Path
+
+    from sqlmesh import Context
+    from sqlmesh.utils import sys_path
+
+    (Path(project_path) / "models" / "extra_for_new_plan.sql").write_text(
+        "MODEL (name test_db.extra_for_new_plan, kind FULL);\nSELECT 1 AS x\n"
+    )
+    with sys_path(Path(project_path)):
+        ctx = Context(paths=[project_path])
+        ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+        ctx.close()
+
+
 class TestEnvironmentChangedDuringRun:
     """SQLMesh exits the run when a plan replaces the environment part-way.
     The task is only done if its interval ended up recorded."""
 
-    @pytest.mark.parametrize(
-        "interruption",
-        [
-            SystemExit(1),
-            UnboundLocalError("local variable 'completion_status' referenced before assignment"),
-        ],
-    )
-    def test_interval_left_missing_is_a_failure(
+    @pytest.mark.parametrize("interruption", INTERRUPTIONS)
+    def test_run_cut_short_by_a_new_plan_is_superseded(
         self, executor, simple_project_with_gaps, interruption
     ):
         task = _unrecorded_task(executor, simple_project_with_gaps)
 
-        with patch.object(executor._ctx, "run", side_effect=interruption):
+        def plan_lands_then_sqlmesh_exits(**kwargs):
+            _apply_a_change(simple_project_with_gaps)
+            raise interruption
+
+        with patch.object(executor._ctx, "run", side_effect=plan_lands_then_sqlmesh_exits):
             result = executor.execute(task, simple_project_with_gaps, "prod")
 
         assert result.status == "failed"
+        assert result.superseded
         assert "modified during execution" in result.error_message
         assert result.duration_ms is not None
 
-    @pytest.mark.parametrize(
-        "interruption",
-        [
-            SystemExit(1),
-            UnboundLocalError("local variable 'completion_status' referenced before assignment"),
-        ],
-    )
+    def test_exit_without_a_new_plan_is_a_real_failure(self, executor, simple_project_with_gaps):
+        """A model that calls sys.exit() must not look like a plan landing: the
+        scheduler would plan it again every couple of seconds, forever."""
+        task = _unrecorded_task(executor, simple_project_with_gaps)
+
+        with patch.object(executor._ctx, "run", side_effect=SystemExit(3)):
+            result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "failed"
+        assert not result.superseded
+        assert "exit code 3" in result.error_message
+
+    @pytest.mark.parametrize("interruption", INTERRUPTIONS)
     def test_interval_already_recorded_is_a_success(self, executor, simple_project, interruption):
         ctx = _warm_executor(executor, simple_project)
         task = _recorded_task(ctx)
@@ -141,14 +173,72 @@ class TestEnvironmentChangedDuringRun:
 
     def test_reraises_other_unbound_local_errors(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         with patch.object(ctx, "run", side_effect=UnboundLocalError("some_other_variable")):
             with pytest.raises(UnboundLocalError, match="some_other_variable"):
                 executor.execute(task, simple_project, "prod")
+
+
+class TestWorkPlannedAgainstAnOlderEnvironment:
+    """A plan can finish between the scheduler planning a task and a worker
+    starting it. The worker must notice, not run stale work and call it done."""
+
+    def _planned_task(self, executor, project_path) -> IntervalTask:
+        return next(
+            t for t in executor.check_intervals(project_path, "prod")
+            if "events_by_day" in t.model_fqn
+        )
+
+    def test_task_for_a_model_that_has_since_changed_is_superseded_without_running(
+        self, executor, simple_project_with_gaps
+    ):
+        from pathlib import Path
+
+        from sqlmesh import Context
+        from sqlmesh.utils import sys_path
+
+        task = self._planned_task(executor, simple_project_with_gaps)
+        assert task.version
+
+        model_file = next(Path(simple_project_with_gaps).glob("models/*events_by_day*"))
+        model_file.write_text(model_file.read_text().rstrip() + "\n-- changed\nLIMIT 1000000\n")
+        with sys_path(Path(simple_project_with_gaps)):
+            ctx = Context(paths=[simple_project_with_gaps])
+            ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+            ctx.close()
+
+        with patch.object(executor._ctx, "run") as run:
+            result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        run.assert_not_called()
+        assert result.status == "failed"
+        assert result.superseded
+        assert "has changed" in result.error_message
+
+    def test_task_for_a_model_no_longer_in_the_environment_is_superseded(
+        self, executor, simple_project_with_gaps
+    ):
+        task = self._planned_task(executor, simple_project_with_gaps)
+        gone = IntervalTask(**{**task.__dict__, "model_fqn": '"db"."test_db"."removed_model"'})
+
+        with patch.object(executor._ctx, "run") as run:
+            result = executor.execute(gone, simple_project_with_gaps, "prod")
+
+        run.assert_not_called()
+        assert result.superseded
+        assert "no longer part of environment" in result.error_message
+
+    def test_task_whose_model_is_unchanged_still_runs_after_an_unrelated_plan(
+        self, executor, simple_project_with_gaps
+    ):
+        task = self._planned_task(executor, simple_project_with_gaps)
+        _apply_a_change(simple_project_with_gaps)
+
+        result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "succeeded", result.error_message
 
 
 class TestNothingToRun:
@@ -165,6 +255,7 @@ class TestNothingToRun:
             result = executor.execute(task, simple_project_with_gaps, "prod")
 
         assert result.status == "failed"
+        assert not result.superseded
         assert "still missing" in result.error_message
 
     def test_nothing_run_because_someone_else_filled_it_is_a_success(
@@ -198,9 +289,7 @@ class TestNothingToRun:
 class TestExecutionFailure:
     def test_general_exception_returns_failed(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         with patch.object(ctx, "run", side_effect=RuntimeError("connection timeout")):
@@ -212,9 +301,7 @@ class TestExecutionFailure:
 
     def test_is_execution_failure_returns_failed(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         mock_result = MagicMock()

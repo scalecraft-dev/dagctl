@@ -1,0 +1,15 @@
+{{- if .Values.apply.enabled }}
+{{- $spec := include "dagctl.applyJobSpec" . }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Named after its own content. A new image (or any other change to this
+  # Job) gives a new name, so a new Job runs and the previous one is removed;
+  # an upgrade that changes nothing here leaves the finished Job in place.
+  name: {{ include "dagctl.fullname" . }}-apply-{{ $spec | sha256sum | trunc 10 }}
+  labels:
+    {{- include "dagctl.labels" . | nindent 4 }}
+    app.kubernetes.io/component: apply
+spec:
+  {{- $spec | nindent 2 }}
+{{- end }}

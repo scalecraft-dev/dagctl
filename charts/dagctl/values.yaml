@@ -20,7 +20,8 @@ project:
   environment: ""       # REQUIRED - the environment to keep up to date, e.g. prod
   executor: sqlmesh
 
-# Environment for every pod that loads the project: scheduler, workers, janitor.
+# Environment for every pod that opens the project: scheduler, workers,
+# janitor and the apply Job.
 # Put warehouse and state-database settings here.
 # Entries must be `value`, `valueFrom.secretKeyRef` or `valueFrom.configMapKeyRef`.
 # Never put a secret in `value`: these entries are copied into a ConfigMap and
@@ -37,7 +38,7 @@ envFrom: []
 #  - secretRef:
 #      name: warehouse
 
-# Pod shape shared by the scheduler, workers and janitor, so that all three see
+# Pod shape shared by the scheduler, workers, janitor and apply Job, so that all see
 # the same project code. `scheduler.nodeSelector`, `scheduler.tolerations` and
 # `scheduler.affinity` override placement for the scheduler alone, e.g. to keep
 # it off a spot pool that the workers use.
@@ -126,6 +127,39 @@ worker:
     name: ""            # defaults to <release>-dagctl-worker
     # e.g. iam.gke.io/gcp-service-account or eks.amazonaws.com/role-arn
     annotations: {}
+
+# Apply the project's pending changes to the environment from inside the
+# cluster (`dagctl apply`). A Job runs once for each new image, or any other
+# change to its own settings, and does nothing when the environment already
+# matches the project. Runs with the worker service account.
+#
+# Off by default, because turning it on means that deploying an image deploys
+# its models, and REMOVES from the environment any model the image no longer
+# contains: put your review in front of whatever changes image.tag. (An image
+# whose project has no models at all is refused.)
+#
+# With Argo CD, enable pruning for this application: the Job only runs again
+# for an image if that image's previous Job was deleted.
+apply:
+  enabled: false
+  # Leave filling new and changed models to the scheduler's Jobs instead of
+  # doing it inside the apply Job. Until they are filled, the environment
+  # points at the new, still empty, tables.
+  skipBackfill: false
+  # Do not run the project's unit tests before applying.
+  skipTests: false
+  # Applying is the one step that reads every model in the project. SQLMesh
+  # does that with one process per CPU core of the node, whatever this pod's
+  # CPU limit, and each process needs memory: a few hundred models on a large
+  # node can need several GiB. 1 reads them in a single process instead.
+  loadProcesses: 1
+  activeDeadlineSeconds: 14400
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
 
 # Removes expired environments and unreferenced tables. Runs with the worker
 # service account.

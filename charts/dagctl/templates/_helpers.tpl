@@ -85,3 +85,89 @@ app.kubernetes.io/component: scheduler
   subPath: dagctl.yaml
   readOnly: true
 {{- end }}
+
+{{/*
+The whole spec of the apply Job. Kept in one place because the Job's name is
+derived from it: a Job cannot be changed once created, so any change here has
+to produce a Job with a different name.
+*/}}
+{{- define "dagctl.applyJobSpec" -}}
+backoffLimit: 0
+activeDeadlineSeconds: {{ int .Values.apply.activeDeadlineSeconds }}
+template:
+  metadata:
+    labels:
+      app.kubernetes.io/name: {{ include "dagctl.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/component: apply
+  spec:
+    serviceAccountName: {{ include "dagctl.workerServiceAccount" . }}
+    restartPolicy: Never
+    {{- with .Values.imagePullSecrets }}
+    imagePullSecrets:
+      {{- range . }}
+      - name: {{ . | quote }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.podSecurityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.initContainers }}
+    initContainers:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    containers:
+      - name: apply
+        image: {{ include "dagctl.image" . | quote }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command: ["dagctl", "apply"]
+        args:
+          - --project-path={{ .Values.project.path }}
+          - --environment={{ include "dagctl.environment" . }}
+          - --executor={{ .Values.project.executor }}
+          {{- if .Values.apply.skipBackfill }}
+          - --skip-backfill
+          {{- end }}
+          {{- if .Values.apply.skipTests }}
+          - --skip-tests
+          {{- end }}
+        env:
+          - name: PYTHONUNBUFFERED
+            value: "1"
+          - name: MAX_FORK_WORKERS
+            value: {{ int .Values.apply.loadProcesses | quote }}
+          {{- with .Values.env }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+        {{- with .Values.envFrom }}
+        envFrom:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.containerSecurityContext }}
+        securityContext:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        resources:
+          {{- toYaml .Values.apply.resources | nindent 10 }}
+        {{- with (include "dagctl.sharedVolumeMounts" . | fromJsonArray) }}
+        volumeMounts:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+    {{- with (include "dagctl.sharedVolumes" . | fromJsonArray) }}
+    volumes:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.affinity }}
+    affinity:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+{{- end }}

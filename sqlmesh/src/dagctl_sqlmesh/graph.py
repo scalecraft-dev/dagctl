@@ -5,16 +5,22 @@ from bisect import bisect_left, bisect_right
 from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
-from dagctl.executor import EnvironmentNotFoundError
+from dagctl.executor import EnvironmentNotReadyError
 from dagctl.models import IntervalTask, TaskState, make_task_id
 
 from .sqlmesh_compat import (
+    Interval,
     allows_partial_intervals,
-    check_intervals_for_environment,
     clear_interval_caches,
-    environment_exists,
+    deployability,
+    due_intervals,
+    environment_readiness,
+    environment_snapshots,
+    fills_intervals_independently,
+    get_environment,
     is_view_model,
     model_start_ms,
+    recorded_intervals,
     reset_state_sync,
     snapshot_version,
 )
@@ -22,7 +28,47 @@ from .views import compute_snapshot_dependencies
 
 logger = logging.getLogger(__name__)
 
-Interval = tuple[int, int]
+
+def _merge_contiguous(intervals: list[Interval]) -> list[Interval]:
+    """Join intervals that follow one another without a gap."""
+    merged: list[Interval] = []
+    for start, end in sorted(intervals):
+        if merged and merged[-1][1] == start:
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def shape_tasks(snapshot: Any, intervals: list[Interval]) -> list[Interval]:
+    """Turn a model's due intervals into the pieces of work to schedule.
+
+    One task per interval only where intervals are independent. Otherwise one
+    task per unbroken stretch of due intervals, and SQLMesh decides how to
+    process it: a single rebuild for a full refresh; in order, by batch size,
+    for a model that reads its own past; the newest interval together with
+    its lookback window.
+    """
+    ordered = sorted(intervals)
+    if not ordered:
+        return []
+    if not fills_intervals_independently(snapshot):
+        return _merge_contiguous(ordered)
+
+    # A first interval that begins before the model's own start cannot be run
+    # by itself: what is left of it after the start is shorter than one
+    # interval, and SQLMesh skips that. It fills that interval together with
+    # the one after it, so the two are one task here.
+    start_ms = model_start_ms(snapshot)
+    if (
+        start_ms is not None
+        and not allows_partial_intervals(snapshot)
+        and ordered[0][0] < start_ms
+        and len(ordered) > 1
+        and ordered[0][1] == ordered[1][0]
+    ):
+        ordered[:2] = [(ordered[0][0], ordered[1][1])]
+    return ordered
 
 
 class TaskGraphBuilder:
@@ -31,16 +77,7 @@ class TaskGraphBuilder:
         self._environment = environment
 
     def check_intervals(self) -> list[IntervalTask]:
-        snapshots, raw = self._get_missing_intervals()
-        if not raw:
-            return []
-        deps = compute_snapshot_dependencies(snapshots, set(raw))
-        never_loaded = {name for name in raw if not snapshots[name].intervals}
-        versions = {name: snapshot_version(snapshots[name]) for name in raw}
-        return self._build_task_graph(raw, deps, never_loaded, versions)
-
-    def _get_missing_intervals(self) -> tuple[dict[str, Any], dict[str, list[Interval]]]:
-        """Read the environment's snapshots and their missing intervals from state.
+        """Read the environment from state and plan what is due.
 
         A fresh state connection is opened each time, so that work recorded by
         other processes (workers, a newly applied plan) is seen. Nothing on
@@ -49,51 +86,34 @@ class TaskGraphBuilder:
         clear_interval_caches()
         reset_state_sync(self._ctx)
 
-        if not environment_exists(self._ctx, self._environment):
-            raise EnvironmentNotFoundError(
-                f"Environment '{self._environment}' does not exist in SQLMesh state."
-            )
+        env = get_environment(self._ctx, self._environment)
+        not_ready = environment_readiness(env, self._environment)
+        if not_ready:
+            raise EnvironmentNotReadyError(not_ready)
 
-        results = check_intervals_for_environment(self._ctx, self._environment)
+        snapshots = environment_snapshots(self._ctx, env)
+        index = deployability(env, snapshots)
 
-        snapshots: dict[str, Any] = {}
         raw: dict[str, list[Interval]] = {}
-        skipped = 0
-        for snapshot, snapshot_intervals in results.items():
-            name = str(snapshot.name)
-            snapshots[name] = snapshot
-            if not snapshot_intervals.intervals:
-                continue
+        for name, intervals in due_intervals(self._ctx, snapshots, index).items():
+            snapshot = snapshots[name]
             if is_view_model(snapshot):
-                skipped += 1
-                logger.debug(f"Skipping VIEW model {snapshot.name}")
                 continue
-            intervals = [(int(iv[0]), int(iv[1])) for iv in snapshot_intervals.intervals]
+            shaped = shape_tasks(snapshot, intervals)
+            if shaped:
+                raw[name] = shaped
+                logger.info(f"{len(intervals)} due interval(s) for {name}: {len(shaped)} task(s)")
+        logger.info(f"{len(raw)} model(s) with due intervals")
+        if not raw:
+            return []
 
-            # An interval that begins before the model's own start is reported
-            # as missing when looking at "everything up to now", but SQLMesh
-            # will not execute it on its own: the part of it after the start
-            # is shorter than one interval. Planning it would dispatch work
-            # that can never complete, every cycle.
-            start_ms = model_start_ms(snapshot)
-            if start_ms is not None and not allows_partial_intervals(snapshot):
-                runnable = [iv for iv in intervals if iv[0] >= start_ms]
-                if len(runnable) != len(intervals):
-                    logger.info(
-                        f"Ignoring {len(intervals) - len(runnable)} interval(s) of "
-                        f"{snapshot.name} that begin before the model's start"
-                    )
-                intervals = runnable
-            if not intervals:
-                continue
-
-            raw[name] = intervals
-            logger.info(f"Found {len(intervals)} missing intervals for {snapshot.name}")
-
-        if skipped:
-            logger.info(f"Skipped {skipped} VIEW model(s)")
-        logger.info(f"{len(raw)} model(s) with missing intervals")
-        return snapshots, raw
+        return self._build_task_graph(
+            raw,
+            compute_snapshot_dependencies(snapshots, set(raw)),
+            never_loaded={n for n in raw if not recorded_intervals(snapshots[n], index)},
+            versions={n: snapshot_version(snapshots[n]) for n in raw},
+            in_order={n for n in raw if not fills_intervals_independently(snapshots[n])},
+        )
 
     def _build_task_graph(
         self,
@@ -101,9 +121,11 @@ class TaskGraphBuilder:
         model_dependencies: dict[str, set[str]],
         never_loaded: set[str] | None = None,
         versions: dict[str, str] | None = None,
+        in_order: set[str] | None = None,
     ) -> list[IntervalTask]:
         never_loaded = never_loaded or set()
         versions = versions or {}
+        in_order = in_order or set()
 
         # Step 1: one task per (model, interval)
         task_ids: dict[str, dict[Interval, str]] = {}
@@ -118,11 +140,14 @@ class TaskGraphBuilder:
                 task_ids[model_fqn][(start_ms, end_ms)] = tid
                 deps_by_task[tid] = set()
 
-        # Step 2: dependency edges by interval containment.
-        # A model's intervals never overlap each other and are aligned to
-        # nested units (5 minutes, hour, day, month...), so for one downstream
-        # interval the upstream intervals that matter are found by position,
-        # not by comparing every pair.
+        # Step 2: a task waits for every upstream task whose time range
+        # overlaps its own. Tasks of one model never overlap each other and
+        # are sorted, so for one downstream task the overlapping upstream
+        # tasks are a contiguous run, found by position.
+        #
+        # Overlap, not containment: tasks are not always single calendar
+        # intervals (a stretch of several, or a first interval joined to the
+        # next), so two ranges can overlap without either containing the other.
         for downstream_model, upstream_models in model_dependencies.items():
             if downstream_model not in raw_intervals:
                 continue
@@ -138,38 +163,36 @@ class TaskGraphBuilder:
 
                 for d_start, d_end in sorted_intervals[downstream_model]:
                     d_tid = task_ids[downstream_model][(d_start, d_end)]
-                    found = False
 
-                    # Fan-in: upstream is finer-grained (e.g. hourly inside daily)
-                    first = bisect_left(upstream_starts, d_start)
+                    first = bisect_right(upstream_starts, d_start) - 1
+                    if first < 0 or upstream[first][1] <= d_start:
+                        first += 1
                     last = bisect_left(upstream_starts, d_end)
-                    for u_start, u_end in upstream[first:last]:
-                        if u_end <= d_end:
-                            deps_by_task[d_tid].add(upstream_ids[(u_start, u_end)])
-                            found = True
-
-                    # Fan-out: upstream is coarser-grained (e.g. daily covers hourly)
-                    covering = bisect_right(upstream_starts, d_start) - 1
-                    if covering >= 0:
-                        u_start, u_end = upstream[covering]
-                        if u_start <= d_start and u_end >= d_end:
-                            deps_by_task[d_tid].add(upstream_ids[(u_start, u_end)])
-                            found = True
+                    overlapping = upstream[first:last]
+                    for interval in overlapping:
+                        deps_by_task[d_tid].add(upstream_ids[interval])
 
                     # An upstream that has never produced anything has no data
                     # for any interval yet. Wait for its first run even when
-                    # its pending intervals do not line up with this one (a
+                    # its pending work does not line up with this task (a
                     # seed or full-refresh table that starts later, say).
-                    if not found and upstream_model in never_loaded and upstream:
+                    if not overlapping and upstream_model in never_loaded and upstream:
                         deps_by_task[d_tid].add(upstream_ids[upstream[0]])
 
-        # Step 3: Assert acyclicity before constructing final task list
+        # Step 3: separate stretches of a model that must be processed in
+        # order run one after the other, oldest first.
+        for model_fqn in in_order:
+            ordered = sorted_intervals.get(model_fqn, [])
+            for earlier, later in zip(ordered, ordered[1:]):
+                deps_by_task[task_ids[model_fqn][later]].add(task_ids[model_fqn][earlier])
+
+        # Step 4: Assert acyclicity before constructing final task list
         try:
             list(TopologicalSorter(deps_by_task).static_order())
         except CycleError as exc:
             raise ValueError(f"Cycle detected in task graph: {exc}") from exc
 
-        # Step 4: Construct IntervalTasks with frozen dependency sets
+        # Step 5: Construct IntervalTasks with frozen dependency sets
         tasks = []
         for model_fqn, ids in task_ids.items():
             for (start_ms, end_ms), tid in ids.items():

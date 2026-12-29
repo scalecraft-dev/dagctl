@@ -44,47 +44,99 @@ def _hourly_intervals(day_start: int, day_end: int) -> list[tuple[int, int]]:
 # P1: Strict containment — partial overlap must not create an edge
 # ---------------------------------------------------------------------------
 
-class TestStrictContainmentNoPartialOverlap:
-    """Partial overlaps (neither fully contains the other) must not add edges."""
+class TestPartialOverlap:
+    """Tasks are not always single calendar intervals: a model that is not
+    filled interval by interval gets one task for a whole stretch. Two tasks
+    can then overlap without either containing the other, and the downstream
+    one still reads what the upstream one produces."""
 
-    def test_partial_overlap_creates_no_edge(self):
-        """Upstream interval [06:00, 18:00) partially overlaps downstream [12:00, 24:00).
+    def test_partial_overlap_creates_an_edge(self):
+        """Upstream stretch [06:00, 18:00) overlaps downstream [12:00, 24:00):
 
-        Neither contains the other:
           upstream:   [06:00 ─────────── 18:00)
           downstream:            [12:00 ───────────── 24:00)
 
-        Under the old any-overlap check an edge would be created.
-        Under strict containment no edge should exist.
+        Without an edge the downstream task could run first, read half of
+        what it needs, and be recorded as complete.
         """
         builder = _make_builder()
 
-        # 2024-01-01 offsets in ms
-        h6  = DAY_START + 6  * HOUR_MS   # 06:00
-        h12 = DAY_START + 12 * HOUR_MS   # 12:00
-        h18 = DAY_START + 18 * HOUR_MS   # 18:00
-        h24 = DAY_END                     # 24:00 (== day end)
+        h6 = DAY_START + 6 * HOUR_MS
+        h12 = DAY_START + 12 * HOUR_MS
+        h18 = DAY_START + 18 * HOUR_MS
+        h24 = DAY_END
 
-        upstream_model   = "db.model_upstream"
+        upstream_model = "db.model_upstream"
         downstream_model = "db.model_downstream"
 
-        raw_intervals = {
-            upstream_model:   [(h6, h18)],   # 6 h window, partially overlapping
-            downstream_model: [(h12, h24)],  # different 12 h window
-        }
-        model_dependencies = {
-            downstream_model: {upstream_model},
-        }
-
-        tasks = builder._build_task_graph(raw_intervals, model_dependencies)
+        tasks = builder._build_task_graph(
+            {upstream_model: [(h6, h18)], downstream_model: [(h12, h24)]},
+            {downstream_model: {upstream_model}},
+        )
 
         task_by_id = {t.task_id: t for t in tasks}
-        d_tid = make_task_id(downstream_model, h12, h24)
-
-        downstream_task = task_by_id[d_tid]
-        assert len(downstream_task.dependencies) == 0, (
-            "Partial overlap must not create a dependency edge under strict containment"
+        downstream_task = task_by_id[make_task_id(downstream_model, h12, h24)]
+        assert downstream_task.dependencies == frozenset(
+            {make_task_id(upstream_model, h6, h18)}
         )
+
+    def test_overlap_in_the_other_direction_creates_an_edge(self):
+        builder = _make_builder()
+        h6, h12, h18 = (DAY_START + h * HOUR_MS for h in (6, 12, 18))
+
+        tasks = builder._build_task_graph(
+            {"up": [(h12, DAY_END)], "down": [(h6, h18)]},
+            {"down": {"up"}},
+        )
+
+        down = next(t for t in tasks if t.model_fqn == "down")
+        assert down.dependencies == frozenset({make_task_id("up", h12, DAY_END)})
+
+    def test_touching_ranges_do_not_overlap(self):
+        builder = _make_builder()
+        h12 = DAY_START + 12 * HOUR_MS
+
+        tasks = builder._build_task_graph(
+            {"up": [(DAY_START, h12)], "down": [(h12, DAY_END)]},
+            {"down": {"up"}},
+        )
+
+        down = next(t for t in tasks if t.model_fqn == "down")
+        assert down.dependencies == frozenset()
+
+    def test_every_overlapping_upstream_task_is_waited_for(self):
+        builder = _make_builder()
+        hours = [(DAY_START + h * HOUR_MS, DAY_START + (h + 1) * HOUR_MS) for h in range(24)]
+        stretch = (DAY_START + 3 * HOUR_MS + HOUR_MS // 2, DAY_START + 6 * HOUR_MS + HOUR_MS // 2)
+
+        tasks = builder._build_task_graph(
+            {"hourly": hours, "stretch": [stretch]}, {"stretch": {"hourly"}}
+        )
+
+        down = next(t for t in tasks if t.model_fqn == "stretch")
+        assert down.dependencies == frozenset(
+            make_task_id("hourly", *hours[h]) for h in (3, 4, 5, 6)
+        )
+
+
+class TestOrderedStretches:
+    def test_separate_stretches_of_an_order_dependent_model_run_oldest_first(self):
+        builder = _make_builder()
+        first, second, third = (0, HOUR_MS), (3 * HOUR_MS, 5 * HOUR_MS), (9 * HOUR_MS, 10 * HOUR_MS)
+
+        tasks = builder._build_task_graph({"m": [third, first, second]}, {}, in_order={"m"})
+
+        by_start = {t.interval_start_ms: t for t in tasks}
+        assert by_start[first[0]].dependencies == frozenset()
+        assert by_start[second[0]].dependencies == frozenset({make_task_id("m", *first)})
+        assert by_start[third[0]].dependencies == frozenset({make_task_id("m", *second)})
+
+    def test_independent_models_get_no_order_between_their_tasks(self):
+        builder = _make_builder()
+
+        tasks = builder._build_task_graph({"m": [(0, HOUR_MS), (HOUR_MS, 2 * HOUR_MS)]}, {})
+
+        assert all(not t.dependencies for t in tasks)
 
     def test_strict_containment_fan_in_creates_edge(self):
         """Sanity-check: a proper fan-in (hourly fully inside daily) still creates edges."""

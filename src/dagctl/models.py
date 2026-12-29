@@ -47,6 +47,11 @@ class TaskResult:
     duration_ms: int | None = None
     rows_processed: int | None = None
     bytes_processed: int | None = None
+    # Failed only because the environment changed underneath the task (a plan
+    # was applied). It says nothing about the task itself: it is not retried
+    # within the run, whose plan is now out of date, and it does not count
+    # towards failure backoff.
+    superseded: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,7 +81,7 @@ def make_task_id(
 class RunResult:
     run_id: str
     status: Literal[
-        "idle", "completed", "failed", "deadlocked", "interrupted", "waiting"
+        "idle", "completed", "failed", "deadlocked", "interrupted", "waiting", "superseded"
     ]
     summary: dict[str, int]
     duration_ms: int

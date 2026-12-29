@@ -100,6 +100,9 @@ class K8sDispatcher:
                 "model_fqn": t.model_fqn,
                 "interval_start_ms": t.interval_start_ms,
                 "interval_end_ms": t.interval_end_ms,
+                # Lets the worker tell that the model has changed since this
+                # work was planned, and refuse to run it.
+                "version": t.version,
             }
             for t in tasks
         ]

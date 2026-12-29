@@ -48,6 +48,7 @@ def parse_results(log_lines: list[str]) -> dict[str, TaskResult]:
             duration_ms=data.get("duration_ms"),
             rows_processed=data.get("rows_processed"),
             bytes_processed=data.get("bytes_processed"),
+            superseded=bool(data.get("superseded", False)),
         )
 
     return results

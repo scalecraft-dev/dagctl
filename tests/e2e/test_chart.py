@@ -9,20 +9,24 @@ accounts, and the workers run the models.
 The scenario is one story told in order, so the tests depend on each other:
 
 1. install before any plan exists: the scheduler waits, without crashing
-2. apply the first plan, with one model set to sleep and one set to fail
+2. turn on the chart's apply Job, which creates the environment unfilled,
+   with one model set to sleep and one set to fail
 3. restart the scheduler while the sleeping model's Job is running
 4. everything that can run does, in dependency order, exactly once
 5. the failing model reports the database error, blocks what depends on it,
    and is backed off instead of being retried on every cycle
 6. clearing the failure lets the rest finish, after which nothing is dispatched
 7. the janitor CronJob and the status and logs commands work in the cluster
+8. a second image, with a changed and an added model, is deployed while a
+   Job is running: its changes are applied, nothing is run twice
 
 Requires a disposable cluster and the project image loaded into it:
 
     make e2e-up e2e-images test-e2e-chart
 
-or set DAGCTL_E2E_KUBECONFIG (and optionally DAGCTL_E2E_IMAGE) yourself. The
-test only ever talks to the cluster in that kubeconfig file.
+or set DAGCTL_E2E_KUBECONFIG (and optionally DAGCTL_E2E_IMAGE and
+DAGCTL_E2E_IMAGE_V2) yourself. The test only ever talks to the cluster in
+that kubeconfig file.
 """
 
 import json
@@ -38,6 +42,7 @@ import pytest
 
 KUBECONFIG = os.environ.get("DAGCTL_E2E_KUBECONFIG", "")
 IMAGE = os.environ.get("DAGCTL_E2E_IMAGE", "dagctl-e2e-project:e2e")
+IMAGE_V2 = os.environ.get("DAGCTL_E2E_IMAGE_V2", "dagctl-e2e-project:e2e-v2")
 NAMESPACE = os.environ.get("DAGCTL_E2E_NAMESPACE", "dagctl-e2e")
 RELEASE = "demo"
 SCHEDULER = f"deploy/{RELEASE}-dagctl"
@@ -212,54 +217,34 @@ def scheduler_pods() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _apply_initial_plan() -> None:
-    """Create the prod environment without backfilling, so that the scheduler
-    has everything to fill."""
-    job = {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {"name": "e2e-first-plan"},
-        "spec": {
-            "backoffLimit": 0,
-            "template": {
-                "spec": {
-                    "restartPolicy": "Never",
-                    "containers": [
-                        {
-                            "name": "plan",
-                            "image": IMAGE,
-                            "imagePullPolicy": "Never",
-                            "command": [
-                                "sqlmesh", "-p", "/app/project", "plan", "prod",
-                                "--no-prompts", "--auto-apply", "--skip-backfill",
-                            ],
-                            "env": [
-                                {"name": "E2E_PGHOST", "value": "postgres"},
-                                {
-                                    "name": "E2E_PGPASSWORD",
-                                    "valueFrom": {
-                                        "secretKeyRef": {"name": "e2e-postgres", "key": "password"}
-                                    },
-                                },
-                            ],
-                        }
-                    ],
-                }
-            },
-        },
-    }
-    kubectl("apply", "-f", "-", stdin=json.dumps(job))
-    result = _run(
-        [
-            "kubectl", "--kubeconfig", KUBECONFIG, "-n", NAMESPACE, "wait",
-            "--for=condition=complete", "job/e2e-first-plan", "--timeout=240s",
-        ],
-        check=False,
-        timeout=300,
+def apply_jobs() -> list[dict]:
+    raw = json.loads(
+        kubectl("get", "jobs", "-l", "app.kubernetes.io/component=apply", "-o", "json")
     )
-    if result.returncode != 0:
-        logs = kubectl("logs", "job/e2e-first-plan", "--tail=60", check=False)
-        raise AssertionError(f"first plan did not complete:\n{logs}")
+    return sorted(raw["items"], key=lambda j: j["metadata"]["creationTimestamp"])
+
+
+def _wait_for_apply_job(not_named: set[str] = frozenset()) -> tuple[str, str]:
+    """Wait for the release's (new) apply Job to finish; return its name and log."""
+
+    def finished():
+        for job in apply_jobs():
+            name = job["metadata"]["name"]
+            if name in not_named:
+                continue
+            conditions = {
+                c["type"] for c in (job.get("status") or {}).get("conditions", [])
+                if c.get("status") == "True"
+            }
+            if "Failed" in conditions:
+                logs = kubectl("logs", f"job/{name}", "--tail=80", check=False)
+                raise RuntimeError(f"apply Job {name} failed:\n{logs}")
+            if "Complete" in conditions:
+                return name
+        return None
+
+    name = wait_for(finished, timeout=420, what="the apply Job to complete")
+    return name, kubectl("logs", f"job/{name}", "--tail=-1", check=False)
 
 
 @pytest.fixture(scope="module")
@@ -275,6 +260,7 @@ def release():
 
     psql("CREATE SCHEMA e2e_ctl")
     psql("CREATE TABLE e2e_ctl.settings (key TEXT PRIMARY KEY, num INT NOT NULL)")
+    psql("CREATE TABLE e2e_ctl.runs (model TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT now())")
     set_setting("slow_seconds", SLOW_SECONDS)
     set_setting("fail", 1)
 
@@ -297,7 +283,15 @@ def release():
 
 
 def _slow_job() -> dict | None:
-    return next((j for j in worker_jobs() if j["model"] == "slow"), None)
+    """The most recent Job for the sleeping model."""
+    jobs = [j for j in worker_jobs() if j["model"] == "slow"]
+    return jobs[-1] if jobs else None
+
+
+def _slow_runs() -> int:
+    """How many times the sleeping model has really been executed (it records
+    each run itself)."""
+    return scalar("SELECT count(*) FROM e2e_ctl.runs WHERE model = 'slow'")
 
 
 def test_scheduler_waits_calmly_while_the_environment_does_not_exist(release):
@@ -321,8 +315,22 @@ def test_scheduler_waits_calmly_while_the_environment_does_not_exist(release):
     assert worker_jobs() == []
 
 
-def test_scheduler_dispatches_real_work_once_a_plan_is_applied(release):
-    _apply_initial_plan()
+def test_scheduler_dispatches_real_work_once_the_apply_job_has_created_the_environment(
+    release,
+):
+    helm(
+        "upgrade", RELEASE, str(CHART), "--reuse-values",
+        "--set", "apply.enabled=true", "--set", "apply.skipBackfill=true",
+        timeout=300,
+    )
+    name, logs = _wait_for_apply_job()
+    release["first_apply_job"] = name
+    assert "Applied to 'prod': 10 added, 0 modified, 0 removed." in logs
+
+    (pod,) = scheduler_pods()
+    assert pod["status"]["containerStatuses"][0]["restartCount"] == 0, (
+        "turning the apply Job on must not restart the scheduler"
+    )
 
     slow = wait_for(
         lambda: (j := _slow_job()) and j["state"] == "active" and j,
@@ -378,14 +386,16 @@ def test_rollout_leaves_the_running_job_alone_and_the_new_scheduler_waits_for_it
         timeout=SLOW_SECONDS + 120,
         what="the sleeping Job to finish",
     )
+    assert _slow_runs() == 1, "the model ran more than once across the restart"
 
 
 def test_everything_that_can_run_is_filled_correctly(release):
     def filled():
+        days = scalar("SELECT count(*) FROM e2e.events_daily")
         return (
-            scalar("SELECT count(*) FROM e2e.summary") == 1
+            days >= 2  # three if the test runs across midnight UTC
+            and psql("SELECT days FROM e2e.summary") == [[str(days)]]
             and scalar("SELECT count(*) FROM e2e.slow") == 1
-            and scalar("SELECT count(*) FROM e2e.events_daily") == 2
             and scalar("SELECT count(*) FROM e2e.user_latest") == 3
             and scalar("SELECT count(*) FROM e2e.py_numbers") == 5
         )
@@ -409,8 +419,11 @@ def test_everything_that_can_run_is_filled_correctly(release):
 
     # Daily table, read through a view: a day has all 1440 minutes only if its
     # 24 hourly intervals were filled before the daily interval ran.
-    assert psql("SELECT minutes FROM e2e.events_daily ORDER BY day_ts") == [["1440"], ["1440"]]
-    assert psql("SELECT days, minutes FROM e2e.summary") == [["2", "2880"]]
+    daily = psql("SELECT minutes FROM e2e.events_daily ORDER BY day_ts")
+    assert len(daily) >= 2 and all(row == ["1440"] for row in daily), daily
+    assert psql("SELECT days, minutes FROM e2e.summary") == [
+        [str(len(daily)), str(1440 * len(daily))]
+    ]
     assert scalar("SELECT count(*) FROM e2e.users") == 3
     assert scalar("SELECT sum(squared) FROM e2e.py_numbers") == 30
 
@@ -462,24 +475,30 @@ def test_failing_model_is_backed_off_not_retried_every_cycle(release):
 
 
 def _assert_no_interval_ran_twice(jobs: list[dict]) -> None:
-    by_interval: dict[tuple, list[dict]] = defaultdict(list)
+    """No stretch of time of any model was completed by two Jobs, or worked on
+    by two Jobs at once. Ranges are compared by overlap: one Job's task can
+    cover several intervals that another Job's tasks cover one by one."""
+    by_model: dict[str, list[tuple[int, int, dict]]] = defaultdict(list)
     for job in jobs:
-        for interval in job["intervals"]:
-            by_interval[(job["model"], *interval)].append(job)
+        for start, end in job["intervals"]:
+            by_model[job["model"]].append((start, end, job))
 
-    for key, runs in by_interval.items():
-        succeeded = [j["name"] for j in runs if j["state"] == "succeeded"]
-        assert len(succeeded) <= 1, f"{key} was completed by more than one Job: {succeeded}"
-
-        timed = sorted(
-            (j for j in runs if j["started"] is not None),
-            key=lambda j: j["started"],
-        )
-        for earlier, later in zip(timed, timed[1:]):
-            earlier_end = earlier["ended"] if earlier["ended"] is not None else float("inf")
-            assert later["started"] >= earlier_end, (
-                f"{key} ran in {earlier['name']} and {later['name']} at the same time"
-            )
+    for model, ranges in by_model.items():
+        for i, (start_a, end_a, job_a) in enumerate(ranges):
+            for start_b, end_b, job_b in ranges[i + 1:]:
+                if job_a is job_b or start_a >= end_b or start_b >= end_a:
+                    continue
+                both = f"{job_a['name']} and {job_b['name']}"
+                assert not (job_a["state"] == job_b["state"] == "succeeded"), (
+                    f"{model}: the same time range was completed by {both}"
+                )
+                if job_a["started"] is None or job_b["started"] is None:
+                    continue
+                first, second = sorted((job_a, job_b), key=lambda j: j["started"])
+                first_end = first["ended"] if first["ended"] is not None else float("inf")
+                assert second["started"] >= first_end, (
+                    f"{model}: {both} worked on the same time range at the same time"
+                )
 
 
 def test_no_interval_ran_twice_or_in_two_jobs_at_once(release):
@@ -543,6 +562,84 @@ def test_status_and_logs_commands_work_inside_the_scheduler_pod_without_flags(re
 
     logs = kubectl("exec", SCHEDULER, "--", "dagctl", "logs", "--latest")
     assert "DAGCTL_RESULT:" in logs, "worker pod logs were not retrieved"
+
+
+def test_new_image_deployed_while_a_job_is_running_is_applied_without_running_anything_twice(
+    release,
+):
+    repository, _, tag = IMAGE_V2.rpartition(":")
+
+    # Put work in flight: the sleeping model becomes due again (its intervals
+    # are removed from SQLMesh's record) and its Job holds on for a while.
+    runs_before = _slow_runs()
+    previous_slow_job = _slow_job()["name"]
+    set_setting("slow_seconds", 30)
+    psql("DELETE FROM sqlmesh._intervals WHERE name LIKE '%\"slow\"'")
+    wait_for(
+        lambda: (j := _slow_job())["name"] != previous_slow_job and j["state"] == "active",
+        timeout=240,
+        what="the sleeping model's Job to start again",
+    )
+    in_flight = _slow_job()
+    jobs_before = worker_jobs()
+
+    helm(
+        "upgrade", RELEASE, str(CHART), "--reuse-values",
+        "--set-string", f"image.repository={repository}",
+        "--set-string", f"image.tag={tag}",
+        "--set", "apply.skipBackfill=false",
+        timeout=300,
+    )
+    name, logs = _wait_for_apply_job(not_named={release["first_apply_job"]})
+    assert "Applied to 'prod': 1 added, 1 modified, 0 removed." in logs
+    assert [j["metadata"]["name"] for j in apply_jobs()] == [name], (
+        "the previous image's apply Job should have been removed"
+    )
+
+    # The changed model has its new column, the added model exists and is filled.
+    days = scalar("SELECT count(*) FROM e2e.events_daily")
+    assert psql("SELECT days, minutes, label FROM e2e.summary") == [
+        [str(days), str(1440 * days), "v2"]
+    ]
+    assert psql("SELECT days_times_ten FROM e2e.added_in_v2") == [[str(days * 10)]]
+
+    kubectl("rollout", "status", SCHEDULER, "--timeout=180s", timeout=240)
+    (pod,) = scheduler_pods()
+    assert pod["spec"]["containers"][0]["image"] == IMAGE_V2
+
+    # The Job that was running through the apply and the scheduler's restart
+    # finished, and its model ran exactly once more: not also by the apply,
+    # and not again by the new scheduler.
+    wait_for(
+        lambda: next(j for j in worker_jobs() if j["name"] == in_flight["name"])["state"]
+        == "succeeded",
+        timeout=180,
+        what="the Job that was in flight to finish",
+    )
+    time.sleep(40)  # a few cycles of the new scheduler against the new environment
+    assert _slow_runs() == runs_before + 1
+
+    statuses = [
+        e["data"]["status"] for e in scheduler_events() if e["event_type"] == "run.completed"
+    ]
+    assert "failed" not in statuses and "deadlocked" not in statuses, statuses
+
+    done_before = {
+        (j["model"], *iv)
+        for j in jobs_before if j["state"] == "succeeded" for iv in j["intervals"]
+    }
+    for job in worker_jobs()[len(jobs_before):]:
+        if job["model"] in ("summary", "added_in_v2"):
+            continue  # new versions: theirs to fill if the plan left anything
+        repeated = [iv for iv in job["intervals"] if (job["model"], *iv) in done_before]
+        assert not repeated, f"{job['name']} re-ran completed work for {job['model']}"
+
+    # (The sleeping model was made due a second time on purpose, above; its
+    # run counter is the check for it.)
+    _assert_no_interval_ran_twice([j for j in worker_jobs() if j["model"] != "slow"])
+    assert scalar("SELECT count(*) FROM e2e.events_hourly") % 60 == 0
+    daily = psql("SELECT minutes FROM e2e.events_daily ORDER BY day_ts")
+    assert all(row == ["1440"] for row in daily), daily
 
 
 def test_kubernetes_never_had_to_restart_the_scheduler(release):

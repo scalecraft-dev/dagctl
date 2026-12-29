@@ -115,6 +115,7 @@ test-e2e: ## Run E2E tests (requires kind cluster)
 E2E_CLUSTER ?= dagctl-e2e
 E2E_KUBECONFIG ?= $(CURDIR)/.e2e/kubeconfig
 E2E_IMAGE ?= dagctl-e2e-project:e2e
+E2E_IMAGE_V2 ?= dagctl-e2e-project:e2e-v2
 
 e2e-up: ## Create a disposable kind cluster for the chart end-to-end test
 	@mkdir -p $(dir $(E2E_KUBECONFIG))
@@ -127,10 +128,13 @@ e2e-up: ## Create a disposable kind cluster for the chart end-to-end test
 e2e-images: ## Build the base and test-project images and load them into the cluster
 	docker build -t dagctl-base:e2e .
 	docker build -t $(E2E_IMAGE) -f tests/e2e/Dockerfile.project tests/e2e
-	kind load docker-image $(E2E_IMAGE) --name $(E2E_CLUSTER)
+	docker build -t $(E2E_IMAGE_V2) --build-arg PROJECT_IMAGE=$(E2E_IMAGE) \
+		-f tests/e2e/Dockerfile.project-v2 tests/e2e
+	kind load docker-image $(E2E_IMAGE) $(E2E_IMAGE_V2) --name $(E2E_CLUSTER)
 
 test-e2e-chart: ## Install the chart and run a real SQLMesh project through it
 	DAGCTL_E2E_KUBECONFIG=$(E2E_KUBECONFIG) DAGCTL_E2E_IMAGE=$(E2E_IMAGE) \
+		DAGCTL_E2E_IMAGE_V2=$(E2E_IMAGE_V2) \
 		pytest tests/e2e/test_chart.py -v
 
 e2e-down: ## Delete the disposable cluster
