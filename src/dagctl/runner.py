@@ -749,8 +749,8 @@ class Runner:
 
         now = time.time()
         held: set[str] = set()
-        # model -> (latest next attempt, failed runs, tasks held, version)
-        by_model: dict[str, tuple[float, int, int, str]] = {}
+        # model -> (latest next attempt, failed runs, tasks held, earliest held task)
+        by_model: dict[str, tuple[float, int, int, IntervalTask]] = {}
         for task in tasks:
             streak = streaks.get(
                 (task.model_fqn, task.version, task.interval_start_ms, task.interval_end_ms)
@@ -763,14 +763,16 @@ class Runner:
             if now >= retry_at:
                 continue
             held.add(task.task_id)
-            latest, most, count, _ = by_model.get(task.model_fqn, (0.0, 0, 0, ""))
+            latest, most, count, earliest = by_model.get(task.model_fqn, (0.0, 0, 0, task))
+            if task.interval_start_ms < earliest.interval_start_ms:
+                earliest = task
             by_model[task.model_fqn] = (
-                max(latest, retry_at), max(most, failures), count + 1, task.version
+                max(latest, retry_at), max(most, failures), count + 1, earliest
             )
 
         announced: dict[tuple[str, str], float] = {}
-        for model_fqn, (retry_at, failures, count, version) in by_model.items():
-            key = (model_fqn, version)
+        for model_fqn, (retry_at, failures, count, earliest) in by_model.items():
+            key = (model_fqn, earliest.version)
             announced[key] = retry_at
             if self._announced_deferrals.get(key) == retry_at:
                 continue
@@ -778,10 +780,12 @@ class Runner:
             self._emit(
                 event_type="task.deferred",
                 model_fqn=model_fqn,
+                task_id=earliest.task_id,
                 data=TaskEventData(
                     model_fqn=model_fqn,
-                    interval_start_ms=0,
-                    interval_end_ms=0,
+                    # of the earliest task held back for this model
+                    interval_start_ms=earliest.interval_start_ms,
+                    interval_end_ms=earliest.interval_end_ms,
                     attempt_number=failures,
                     will_retry=True,
                     error_message=(

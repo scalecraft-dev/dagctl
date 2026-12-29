@@ -182,3 +182,137 @@ def test_one_loader_process_unless_told_otherwise():
 
     assert default.stdout.strip() == "1", default.stderr[-300:]
     assert chosen.stdout.strip() == "4"
+
+
+def test_full_state_is_back_in_place_after_a_task_however_it_ended(
+    executor, simple_project_with_gaps
+):
+    """The trimmed view must never outlive the run it was made for: the checks
+    that follow, and the next task, need the whole environment."""
+    from unittest.mock import patch
+
+    tasks = executor.check_intervals(simple_project_with_gaps, "prod")
+    task = next(t for t in tasks if not t.dependencies)
+
+    for outcome in (RuntimeError("warehouse went away"), SystemExit(3), None):
+        if outcome is None:
+            executor.execute(task, simple_project_with_gaps, "prod")
+        else:
+            with patch.object(executor._ctx, "run", side_effect=outcome):
+                executor.execute(task, simple_project_with_gaps, "prod")
+        assert not isinstance(executor._ctx.state_sync, TaskScopedState), outcome
+        assert not isinstance(
+            getattr(executor._ctx.state_sync, "state_sync", None), TaskScopedState
+        ), outcome
+
+
+def test_environment_with_before_or_after_statements_is_not_trimmed(tmp_path):
+    """SQLMesh runs before_all / after_all with every run and hands their
+    macros the list of models it has loaded. A macro that rebuilds something
+    from that list (grants, a manifest) must be given all of them."""
+    from pathlib import Path
+
+    from sqlmesh import Context
+    from sqlmesh.utils import sys_path
+
+    project = tmp_path / "project"
+    (project / "models").mkdir(parents=True)
+    (project / "macros").mkdir()
+    (project / "macros" / "__init__.py").write_text("")
+    (project / "macros" / "record.py").write_text(
+        "from sqlmesh import macro\n\n\n"
+        "@macro()\n"
+        "def record_views(evaluator):\n"
+        "    names = '|'.join(sorted(str(v) for v in evaluator.views))\n"
+        "    return f\"CREATE OR REPLACE TABLE meta.views AS SELECT '{names}' AS names\"\n"
+    )
+    (project / "config.yaml").write_text(
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        f"      database: {project / 'db.duckdb'}\n"
+        "default_gateway: local\nmodel_defaults:\n  dialect: duckdb\n  start: 1 day ago\n"
+        "before_all:\n  - CREATE SCHEMA IF NOT EXISTS meta\n"
+        "after_all:\n  - \"@record_views()\"\n"
+    )
+    for name in ("a", "b", "c"):
+        (project / "models" / f"{name}.sql").write_text(
+            f"MODEL (name t.{name}, kind FULL, cron '@daily');\nSELECT 1 AS x\n"
+        )
+    with sys_path(Path(project)):
+        ctx = Context(paths=[str(project)])
+        ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+        ctx.close()
+
+    worker = SQLMeshExecutor()
+    try:
+        task = next(
+            t for t in worker.check_intervals(str(project), "prod") if _short(t.model_fqn) == "a"
+        )
+        assert worker.execute(task, str(project), "prod").status == "succeeded"
+    finally:
+        worker.close()
+
+    with sys_path(Path(project)):
+        ctx = Context(paths=[str(project)])
+    try:
+        (names,) = ctx.engine_adapter.fetchall("SELECT names FROM meta.views")[0]
+    finally:
+        ctx.close()
+    assert {_short(n) for n in names.split("|")} == {"a", "b", "c"}
+
+
+def test_only_prod_snapshots_are_kept_between_checks(tmp_path):
+    """Outside prod, whether a snapshot is a preview can change without that
+    environment's plan changing, so nothing about it may be kept."""
+    from pathlib import Path
+
+    from sqlmesh import Context
+    from sqlmesh.utils import sys_path
+
+    project = tmp_path / "project"
+    (project / "models").mkdir(parents=True)
+    (project / "config.yaml").write_text(
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        f"      database: {project / 'db.duckdb'}\n"
+        "default_gateway: local\nmodel_defaults:\n  dialect: duckdb\n  start: 1 day ago\n"
+    )
+    (project / "models" / "a.sql").write_text(
+        "MODEL (name t.a, kind FULL, cron '@daily');\nSELECT 1 AS x\n"
+    )
+    with sys_path(Path(project)):
+        ctx = Context(paths=[str(project)])
+        ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+        ctx.plan(
+            environment="dev", no_prompts=True, auto_apply=True, skip_backfill=True,
+            include_unmodified=True,
+        )
+        ctx.close()
+
+    scheduler = SQLMeshExecutor()
+    try:
+        scheduler.check_intervals(str(project), "dev")
+        with _Loads() as later:
+            scheduler.check_intervals(str(project), "dev")
+    finally:
+        scheduler.close()
+
+    assert later.names == {"a"}, "dev must be read afresh on every check"
+
+
+def test_scoped_view_is_removed_when_the_block_ends_normally_or_not():
+    from dagctl_sqlmesh.state_view import scoped_to_task
+
+    full = SimpleNamespace(get_environment_statements=lambda name: [])
+    ctx = SimpleNamespace(state_sync=full, _state_sync=full)
+    env = SimpleNamespace(name="prod", snapshots=[_info("a")])
+
+    with scoped_to_task(ctx, env, "a"):
+        assert isinstance(ctx._state_sync, TaskScopedState)
+    assert ctx._state_sync is full
+
+    for raised in (RuntimeError("boom"), SystemExit(1)):
+        try:
+            with scoped_to_task(ctx, env, "a"):
+                raise raised
+        except BaseException:
+            pass
+        assert ctx._state_sync is full, raised

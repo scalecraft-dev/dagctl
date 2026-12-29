@@ -4,17 +4,22 @@ All direct use of SQLMesh internals is isolated here so that version
 upgrades only require changes in one place.
 """
 
+import inspect
 import logging
+from bisect import bisect_right
+from graphlib import TopologicalSorter
 from typing import Any
 
 from sqlmesh import Context
 from sqlmesh.core import constants as c
+from sqlmesh.core.context import ExecutionContext
 from sqlmesh.core.snapshot import DeployabilityIndex
 from sqlmesh.core.snapshot.definition import (
     compute_missing_intervals,
     expand_range,
     inclusive_exclusive,
     missing_intervals,
+    start_date,
 )
 from sqlmesh.utils.date import to_timestamp
 
@@ -106,36 +111,131 @@ def recorded_intervals(snapshot, index: DeployabilityIndex) -> list[Interval]:
     return [(int(low), int(high)) for low, high in intervals]
 
 
+def _merged(intervals) -> list[Interval]:
+    merged: list[Interval] = []
+    for low, high in sorted(intervals):
+        if merged and low <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def _clear_of(intervals: list[Interval], held, *, in_order: bool) -> list[Interval]:
+    """The intervals that do not overlap any held-back range. For a model that
+    must be processed in order, everything from the first overlap on is out."""
+    blocked = _merged(held)
+    starts = [low for low, _ in blocked]
+    clear: list[Interval] = []
+    for low, high in sorted(intervals):
+        at = bisect_right(starts, low) - 1
+        overlaps = (at >= 0 and blocked[at][1] > low) or (
+            at + 1 < len(blocked) and blocked[at + 1][0] < high
+        )
+        if overlaps:
+            if in_order:
+                break
+            continue
+        clear.append((low, high))
+    return clear
+
+
+# Newer SQLMesh versions tell a signal which of its parents' intervals are
+# about to run; older ones have no such argument.
+_SIGNALS_SEE_PARENT_INTERVALS = (
+    "parent_intervals" in inspect.signature(ExecutionContext.__init__).parameters
+)
+
+
+def _signal_context(
+    ctx: Context,
+    snapshots: dict[str, Any],
+    index: DeployabilityIndex,
+    snapshot,
+    *,
+    parent_intervals,
+) -> ExecutionContext:
+    """The context a model's signals are evaluated in, as `sqlmesh run` builds it."""
+    adapter = ctx.snapshot_evaluator.get_adapter(snapshot.model_gateway)
+    extra = {"parent_intervals": parent_intervals} if _SIGNALS_SEE_PARENT_INTERVALS else {}
+    return ExecutionContext(
+        adapter,
+        snapshots,
+        index,
+        default_dialect=adapter.dialect,
+        default_catalog=ctx.default_catalog,
+        **extra,
+    )
+
+
 def due_intervals(
     ctx: Context, snapshots: dict[str, Any], index: DeployabilityIndex
 ) -> dict[str, list[Interval]]:
     """What SQLMesh itself would run now: missing intervals, by model.
 
-    Uses the same computation as `sqlmesh run`, including whether each
-    model's signals say its intervals are ready. A signal that cannot be
-    evaluated holds back only its own model.
+    Follows what `sqlmesh run` does with signals. A model's intervals are due
+    only where its signals report them ready, and an interval a model is
+    holding back is held back for everything downstream of it as well:
+    without that, a model would run before the data it reads has arrived,
+    find nothing, and be recorded as complete. A signal that cannot be
+    evaluated counts as "not ready" for all of its model's intervals.
     """
-    execution_context = None
+    missing = {
+        str(snapshot.name): [(int(low), int(high)) for low, high in intervals]
+        for snapshot, intervals in missing_intervals(
+            snapshots.values(), deployability_index=index
+        ).items()
+    }
+
+    parents = {
+        name: [str(p.name) for p in snapshot.parents if str(p.name) in snapshots]
+        for name, snapshot in snapshots.items()
+    }
     due: dict[str, list[Interval]] = {}
-    for snapshot, intervals in missing_intervals(
-        snapshots.values(), deployability_index=index
-    ).items():
-        if snapshot.is_model and snapshot.model.signals:
-            if execution_context is None:
-                execution_context = ctx.execution_context(
-                    deployability_index=index, snapshots=snapshots
-                )
+    held_back: dict[str, set[Interval]] = {}
+
+    for name in TopologicalSorter(parents).static_order():
+        snapshot = snapshots[name]
+        intervals = missing.get(name, [])
+        held: set[Interval] = set()
+
+        if intervals and snapshot.is_model and snapshot.model.signals:
+            # Built outside the try below: only the signal's own code may fail
+            # quietly. A mistake here must not look like "not ready" forever.
+            signal_context = _signal_context(
+                ctx,
+                snapshots,
+                index,
+                snapshot,
+                parent_intervals=[
+                    interval
+                    for parent in parents[name]
+                    if not snapshots[parent].is_external
+                    for interval in due.get(parent, [])
+                ],
+            )
             try:
-                intervals = snapshot.check_ready_intervals(intervals, execution_context)
+                ready = snapshot.check_ready_intervals(intervals, signal_context)
+                ready = [(int(low), int(high)) for low, high in ready]
             except Exception:
                 logger.warning(
-                    "Could not evaluate the signals of %s; not planning it this cycle",
+                    "Could not evaluate the signals of %s; treating its intervals as "
+                    "not ready this cycle",
                     snapshot.name,
                     exc_info=True,
                 )
-                continue
+                ready = []
+            held = set(intervals) - set(ready)
+            intervals = ready
+
+        for parent in parents[name]:
+            held |= held_back.get(parent, set())
+        held_back[name] = held
+
+        if intervals and held:
+            intervals = _clear_of(intervals, held, in_order=bool(snapshot.depends_on_past))
         if intervals:
-            due[str(snapshot.name)] = [(int(low), int(high)) for low, high in intervals]
+            due[name] = intervals
     return due
 
 
@@ -175,14 +275,23 @@ def is_view_model(snapshot) -> bool:
     return snapshot.is_view and not snapshot.is_materialized_view
 
 
-def model_start_ms(snapshot) -> int | None:
-    """The model's own start as an epoch timestamp, or None if it has none.
+def model_start_ms(snapshot, snapshots, relative_to_ms: int | None = None) -> int:
+    """Where SQLMesh considers the model's history to begin.
 
-    Relative starts ("1 week ago") are evaluated now, as SQLMesh does when it
-    decides what a run may execute.
+    The model's own `start` if it has one, otherwise the earliest start of
+    what it reads (found through `snapshots`), otherwise one interval before
+    `relative_to_ms` (or now). This is SQLMesh's own rule, used unchanged:
+    it decides what a run may execute, so planning has to agree with it.
     """
-    start = snapshot.node.start
-    return to_timestamp(start) if start else None
+    return int(
+        to_timestamp(
+            start_date(
+                snapshot,
+                snapshots.values() if isinstance(snapshots, dict) else snapshots,
+                relative_to=relative_to_ms,
+            )
+        )
+    )
 
 
 def interval_unit_ms(snapshot) -> int:

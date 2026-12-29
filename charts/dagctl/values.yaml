@@ -82,12 +82,14 @@ scheduler:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # The scheduler holds the environment's snapshots in memory: roughly 1.5 GiB
+  # at 500 models with large queries, far less for a small project.
   resources:
     requests:
       cpu: 250m
       memory: 1Gi
     limits:
-      memory: 2Gi
+      memory: 4Gi
   podLabels: {}
   podAnnotations: {}
   # Seconds the scheduler is given to stop. Worker Jobs keep running through

@@ -6,8 +6,8 @@ No SQLMesh context is required for these tests.
 """
 
 import pytest
-
 from dagctl.models import make_task_id
+
 from dagctl_sqlmesh.graph import TaskGraphBuilder
 
 
@@ -322,3 +322,33 @@ class TestCycleDetectionRaises:
         task_by_id = {t.task_id: t for t in tasks}
         a_tid = make_task_id(model_a, DAY_START, DAY_END)
         assert len(task_by_id[a_tid].dependencies) == 0
+
+
+class TestModelsThatReadTheirInputAsAWhole:
+    def test_full_refresh_waits_for_all_pending_upstream_work_whatever_the_time_ranges(self):
+        """A full refresh that starts later than its upstream overlaps only the
+        upstream's recent tasks, but it reads the whole upstream table."""
+        builder = _make_builder()
+        day = 24 * HOUR_MS
+        upstream = [(d * day, (d + 1) * day) for d in range(5)]
+
+        tasks = builder._build_task_graph(
+            {"up": upstream, "full": [(4 * day, 5 * day)]},
+            {"full": {"up"}},
+            reads_everything={"full"},
+        )
+
+        full = next(t for t in tasks if t.model_fqn == "full")
+        assert full.dependencies == frozenset(make_task_id("up", *iv) for iv in upstream)
+
+    def test_time_partitioned_model_waits_only_for_what_overlaps(self):
+        builder = _make_builder()
+        day = 24 * HOUR_MS
+        upstream = [(d * day, (d + 1) * day) for d in range(5)]
+
+        tasks = builder._build_task_graph(
+            {"up": upstream, "inc": [(4 * day, 5 * day)]}, {"inc": {"up"}}
+        )
+
+        inc = next(t for t in tasks if t.model_fqn == "inc")
+        assert inc.dependencies == frozenset({make_task_id("up", 4 * day, 5 * day)})

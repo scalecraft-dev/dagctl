@@ -709,6 +709,37 @@ def test_deferral_is_announced_when_it_starts_and_when_it_moves_not_on_every_pol
         runner.run_once()
     assert len(events.of("task.deferred")) == 2
     assert project.executed.count("broken") == 2
+    announced = events.of("task.deferred")[0]
+    assert (announced.data.interval_start_ms, announced.data.interval_end_ms) == (
+        broken.interval_start_ms, broken.interval_end_ms,
+    ), "the event must carry a real interval, not a placeholder"
+
+
+def test_console_output_says_when_work_is_backing_off_or_waiting(capsys):
+    from datetime import datetime, timezone
+
+    from dagctl._event_handlers import ConsoleEventHandler
+    from dagctl.events import Event, RunEventData, TaskEventData
+
+    handler = ConsoleEventHandler()
+    now = datetime.now(timezone.utc)
+    handler.on_event(Event(
+        event_type="task.deferred", timestamp=now, run_id=None, task_id="t", model_fqn="m",
+        data=TaskEventData(
+            model_fqn="m", interval_start_ms=0, interval_end_ms=1,
+            error_message="1 task(s) failed in 2 run(s); next attempt after 12:00:00 UTC.",
+        ),
+    ))
+    handler.on_event(Event(
+        event_type="run.phase_changed", timestamp=now, run_id=None, task_id=None, model_fqn=None,
+        data=RunEventData(
+            phase="waiting_for_environment", status="Environment 'prod' does not exist"
+        ),
+    ))
+
+    out = capsys.readouterr().out
+    assert "Backing off: m" in out and "next attempt after" in out
+    assert "Waiting: Environment 'prod' does not exist" in out
 
 
 def test_schema_upgrade_tolerates_another_process_having_made_it_first(tmp_path):

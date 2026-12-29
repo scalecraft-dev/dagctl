@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from sqlmesh import Context
+from sqlmesh.core import constants as c
 from sqlmesh.core.state_sync.base import DelegatingStateSync
 
 logger = logging.getLogger(__name__)
@@ -63,8 +64,17 @@ class TaskScopedState(DelegatingStateSync):
 @contextmanager
 def scoped_to_task(ctx: Context, env, model_fqn: str):
     """Within the block, SQLMesh sees `env` as just the task's model and its
-    upstream models."""
+    upstream models.
+
+    Not when the environment has before_all / after_all statements: SQLMesh
+    runs those with every run and hands them the list of models it has
+    loaded, and a macro that builds something from that list (grants, a
+    manifest) must see all of them.
+    """
     full = ctx.state_sync
+    if full.get_environment_statements(env.name):
+        yield
+        return
     ctx._state_sync = TaskScopedState(full, env.name, upstream_closure(env, model_fqn))
     try:
         yield
@@ -79,6 +89,7 @@ class EnvironmentSnapshots:
     intervals it has. So definitions are parsed once and intervals are
     re-read on every call. Everything is dropped when the environment moves
     to a new plan, which also covers the few other fields a plan can change.
+    Only prod is kept this way.
     """
 
     def __init__(self) -> None:
@@ -87,6 +98,15 @@ class EnvironmentSnapshots:
         self._by_id: dict[Any, Any] = {}
 
     def load(self, ctx: Context, env) -> dict[str, Any]:
+        if env.name != c.PROD:
+            # Outside prod, whether a snapshot is a preview can change without
+            # this environment's plan changing (a prod plan promotes it).
+            # Read everything each time.
+            self._by_id = {}
+            return {
+                str(snapshot.name): snapshot
+                for snapshot in ctx.state_sync.get_snapshots(env.snapshots).values()
+            }
         if (env.name, env.plan_id) != (self._environment, self._plan_id):
             self._by_id = {}
             self._environment, self._plan_id = env.name, env.plan_id

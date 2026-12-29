@@ -63,7 +63,8 @@ def apply(project_path, environment, executor_name, skip_backfill, skip_tests):
 
     # As the first process in a container, SIGTERM would otherwise be ignored:
     # a replaced apply Job would keep going beside its replacement until it
-    # was killed. Stop at once; an interrupted apply is finished by the next.
+    # was killed. Exit instead (a query that is already running is waited
+    # for first); an interrupted apply is finished by the next one.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
 
     # Must happen before the project's config is loaded: a hosted config.py

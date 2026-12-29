@@ -40,7 +40,7 @@ def _merge_contiguous(intervals: list[Interval]) -> list[Interval]:
     return merged
 
 
-def shape_tasks(snapshot: Any, intervals: list[Interval]) -> list[Interval]:
+def shape_tasks(snapshot: Any, intervals: list[Interval], start_ms: int) -> list[Interval]:
     """Turn a model's due intervals into the pieces of work to schedule.
 
     One task per interval only where intervals are independent. Otherwise one
@@ -55,14 +55,13 @@ def shape_tasks(snapshot: Any, intervals: list[Interval]) -> list[Interval]:
     if not fills_intervals_independently(snapshot):
         return _merge_contiguous(ordered)
 
-    # A first interval that begins before the model's own start cannot be run
-    # by itself: what is left of it after the start is shorter than one
-    # interval, and SQLMesh skips that. It fills that interval together with
-    # the one after it, so the two are one task here.
-    start_ms = model_start_ms(snapshot)
+    # A first interval that begins before the model's start (its own, or the
+    # one it inherits from what it reads) cannot be run by itself: what is
+    # left of it after the start is shorter than one interval, and SQLMesh
+    # skips that. It fills that interval together with the one after it, so
+    # the two are one task here.
     if (
-        start_ms is not None
-        and not allows_partial_intervals(snapshot)
+        not allows_partial_intervals(snapshot)
         and ordered[0][0] < start_ms
         and len(ordered) > 1
         and ordered[0][1] == ordered[1][0]
@@ -101,9 +100,11 @@ class TaskGraphBuilder:
         raw: dict[str, list[Interval]] = {}
         for name, intervals in due_intervals(self._ctx, snapshots, index).items():
             snapshot = snapshots[name]
-            if is_view_model(snapshot):
+            # Views are created by plans and never run as tasks; standalone
+            # audits are not models and cannot be run one at a time.
+            if not snapshot.is_model or is_view_model(snapshot):
                 continue
-            shaped = shape_tasks(snapshot, intervals)
+            shaped = shape_tasks(snapshot, intervals, model_start_ms(snapshot, snapshots))
             if shaped:
                 raw[name] = shaped
                 logger.info(f"{len(intervals)} due interval(s) for {name}: {len(shaped)} task(s)")
@@ -117,6 +118,7 @@ class TaskGraphBuilder:
             never_loaded={n for n in raw if not recorded_intervals(snapshots[n], index)},
             versions={n: snapshot_version(snapshots[n]) for n in raw},
             in_order={n for n in raw if not fills_intervals_independently(snapshots[n])},
+            reads_everything={n for n in raw if not snapshots[n].is_incremental_by_time_range},
         )
 
     def _build_task_graph(
@@ -126,10 +128,12 @@ class TaskGraphBuilder:
         never_loaded: set[str] | None = None,
         versions: dict[str, str] | None = None,
         in_order: set[str] | None = None,
+        reads_everything: set[str] | None = None,
     ) -> list[IntervalTask]:
         never_loaded = never_loaded or set()
         versions = versions or {}
         in_order = in_order or set()
+        reads_everything = reads_everything or set()
 
         # Step 1: one task per (model, interval)
         task_ids: dict[str, dict[Interval, str]] = {}
@@ -167,6 +171,14 @@ class TaskGraphBuilder:
 
                 for d_start, d_end in sorted_intervals[downstream_model]:
                     d_tid = task_ids[downstream_model][(d_start, d_end)]
+
+                    # A model that is not built from a time range of its
+                    # input (a full refresh, a unique-key merge) reads the
+                    # upstream table as a whole, so it waits for all of the
+                    # upstream's pending work, whatever the time ranges.
+                    if downstream_model in reads_everything:
+                        deps_by_task[d_tid].update(upstream_ids.values())
+                        continue
 
                     first = bisect_right(upstream_starts, d_start) - 1
                     if first < 0 or upstream[first][1] <= d_start:

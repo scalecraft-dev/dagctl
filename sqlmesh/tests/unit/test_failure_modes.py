@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from dagctl.models import IntervalTask, TaskState, make_task_id
 
 
@@ -229,6 +228,54 @@ class TestWorkPlannedAgainstAnOlderEnvironment:
         run.assert_not_called()
         assert result.superseded
         assert "no longer part of environment" in result.error_message
+
+    def _change_the_model(self, project_path: str) -> None:
+        from pathlib import Path
+
+        from sqlmesh import Context
+        from sqlmesh.utils import sys_path
+
+        model_file = next(Path(project_path).glob("models/*events_by_day*"))
+        model_file.write_text(model_file.read_text().rstrip() + "\n-- changed\nLIMIT 1000000\n")
+        with sys_path(Path(project_path)):
+            ctx = Context(paths=[project_path])
+            ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+            ctx.close()
+
+    def test_plan_that_lands_while_the_task_runs_supersedes_a_clean_return(
+        self, executor, simple_project_with_gaps
+    ):
+        """SQLMesh does not always notice. The outcome is only trusted if the
+        model is still the version the work was planned for."""
+        task = self._planned_task(executor, simple_project_with_gaps)
+
+        def model_changes_then_run_returns(**kwargs):
+            self._change_the_model(simple_project_with_gaps)
+            return MagicMock(is_failure=False)
+
+        with patch.object(executor._ctx, "run", side_effect=model_changes_then_run_returns):
+            result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.superseded
+        assert "has changed" in result.error_message
+
+    @pytest.mark.parametrize("how", ["reported failure", "exception"])
+    def test_failure_of_work_that_was_overtaken_is_superseded_not_a_failure(
+        self, executor, simple_project_with_gaps, how
+    ):
+        task = self._planned_task(executor, simple_project_with_gaps)
+
+        def model_changes_then_run_fails(**kwargs):
+            self._change_the_model(simple_project_with_gaps)
+            if how == "exception":
+                raise RuntimeError("relation does not exist")
+            return MagicMock(is_failure=True)
+
+        with patch.object(executor._ctx, "run", side_effect=model_changes_then_run_fails):
+            result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "failed"
+        assert result.superseded, "a failure caused by the plan landing counted as the task's own"
 
     def test_task_whose_model_is_unchanged_still_runs_after_an_unrelated_plan(
         self, executor, simple_project_with_gaps

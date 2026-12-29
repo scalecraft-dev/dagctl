@@ -336,11 +336,28 @@ one after it; SQLMesh does not run it by itself.
 
 ### Environments and signals
 
-What is due is worked out the way `sqlmesh run` does it. In environments
-other than prod, forward-only changes are previews with their own record of
-what has been filled. A model with signals is planned only for the intervals
-its signals report as ready; a signal that raises holds back its own model
-for that cycle and is logged.
+What is due is worked out with SQLMesh's own computation.
+
+- In environments other than prod, forward-only changes are previews with
+  their own record of what has been filled.
+- A model with signals is planned only for the intervals its signals report
+  as ready, and those intervals are held back for everything downstream of
+  it as well, so nothing runs before the data it reads has arrived. A signal
+  that raises counts as "not ready" and is logged.
+- Signals are evaluated by the scheduler on every check. Keep them quick: a
+  slow one delays all planning.
+
+### What SQLMesh features are not supported
+
+- **Auto-restatement** (`auto_restatement_cron`). The scheduler does not
+  plan restatements.
+- **Standalone audits.** They are not models and are not run. Audits
+  attached to a model run with it as usual.
+- **`before_all` / `after_all` run with every task**, not once per run,
+  because every task is its own SQLMesh run. Keep them cheap and safe to
+  repeat. A project that has them also gives up the per-task saving
+  described under "Size and resources": each task reads the whole
+  environment, so that their macros see every model.
 
 ### Size and resources
 
@@ -350,10 +367,12 @@ What each process reads decides what it costs:
   They never read the model files; what to run comes from the environment
   in SQLMesh state.
 - **A worker** reads from state only its task's model and the models
-  upstream of it, not the whole environment.
-- **The scheduler** reads every snapshot of the environment once per applied
-  plan, keeps them, and on each later check re-reads only which intervals are
-  filled.
+  upstream of it, not the whole environment (unless the project has
+  `before_all` / `after_all` statements; see above).
+- **The scheduler** reads every snapshot of the environment when it starts
+  and after each applied plan, keeps them, and on each later check re-reads
+  only which intervals are filled. (This is for prod; other environments are
+  read in full on every check.)
 - **`dagctl apply`** is the one step that reads and parses every model.
 
 SQLMesh parses with one process per CPU core it can see, which inside a
@@ -366,7 +385,7 @@ Postgres, on a single-node kind cluster with eight concurrent workers:
 | | Time | Memory |
 |---|---|---|
 | `dagctl apply`, creating everything | about 90 s | about 1.4 GiB |
-| Scheduler, first check after a plan | 10 to 30 s | under 1 GiB |
+| Scheduler, first check after it starts or a plan lands | 10 to 30 s | up to 1.5 GiB |
 | Scheduler, later checks | under 1 s | |
 | One worker Job, start to finish | about 5 s | under 200 MiB |
 | Filling everything: 1,639 tasks in 391 Jobs | under 6 min | |
