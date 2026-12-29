@@ -72,9 +72,10 @@ def shape_tasks(snapshot: Any, intervals: list[Interval]) -> list[Interval]:
 
 
 class TaskGraphBuilder:
-    def __init__(self, ctx, environment: str) -> None:
+    def __init__(self, ctx, environment: str, snapshot_cache=None) -> None:
         self._ctx = ctx
         self._environment = environment
+        self._snapshot_cache = snapshot_cache
 
     def check_intervals(self) -> list[IntervalTask]:
         """Read the environment from state and plan what is due.
@@ -91,7 +92,10 @@ class TaskGraphBuilder:
         if not_ready:
             raise EnvironmentNotReadyError(not_ready)
 
-        snapshots = environment_snapshots(self._ctx, env)
+        if self._snapshot_cache is not None:
+            snapshots = self._snapshot_cache.load(self._ctx, env)
+        else:
+            snapshots = environment_snapshots(self._ctx, env)
         index = deployability(env, snapshots)
 
         raw: dict[str, list[Interval]] = {}

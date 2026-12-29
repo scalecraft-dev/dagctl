@@ -159,7 +159,7 @@ apply:
       cpu: 250m
       memory: 1Gi
     limits:
-      memory: 2Gi
+      memory: 4Gi
 
 # Removes expired environments and unreferenced tables. Runs with the worker
 # service account.

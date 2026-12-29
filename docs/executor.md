@@ -342,6 +342,37 @@ what has been filled. A model with signals is planned only for the intervals
 its signals report as ready; a signal that raises holds back its own model
 for that cycle and is logged.
 
+### Size and resources
+
+What each process reads decides what it costs:
+
+- **Scheduler and workers** open the project for its configuration only.
+  They never read the model files; what to run comes from the environment
+  in SQLMesh state.
+- **A worker** reads from state only its task's model and the models
+  upstream of it, not the whole environment.
+- **The scheduler** reads every snapshot of the environment once per applied
+  plan, keeps them, and on each later check re-reads only which intervals are
+  filled.
+- **`dagctl apply`** is the one step that reads and parses every model.
+
+SQLMesh parses with one process per CPU core it can see, which inside a
+container is every core of the node whatever the CPU limit, and each process
+needs memory. dagctl's processes use one unless `MAX_FORK_WORKERS` is set.
+
+As an indication, a synthetic project of 518 models (about 3 MB of SQL) on
+Postgres, on a single-node kind cluster with eight concurrent workers:
+
+| | Time | Memory |
+|---|---|---|
+| `dagctl apply`, creating everything | about 90 s | about 1.4 GiB |
+| Scheduler, first check after a plan | 10 to 30 s | under 1 GiB |
+| Scheduler, later checks | under 1 s | |
+| One worker Job, start to finish | about 5 s | under 200 MiB |
+| Filling everything: 1,639 tasks in 391 Jobs | under 6 min | |
+
+Your models' own queries come on top of this.
+
 ### Failing work
 
 A task that fails is retried up to `execution.max_retries` times within the

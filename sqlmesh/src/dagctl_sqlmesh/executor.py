@@ -26,6 +26,7 @@ from .sqlmesh_compat import (
     reset_state_sync,
     snapshot_version,
 )
+from .state_view import EnvironmentSnapshots, scoped_to_task
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class SQLMeshExecutor:
     def __init__(self) -> None:
         self._ctx: Context | None = None
         self._console: StatsCapturingConsole | None = None
+        self._snapshots = EnvironmentSnapshots()
 
     def _get_or_create_context(self, project_path: str) -> tuple[Context, StatsCapturingConsole]:
         with _context_creation_lock:
@@ -89,7 +91,7 @@ class SQLMeshExecutor:
         self, project_path: str, environment: str
     ) -> list[IntervalTask]:
         ctx, _ = self._get_or_create_context(project_path)
-        builder = TaskGraphBuilder(ctx, environment)
+        builder = TaskGraphBuilder(ctx, environment, snapshot_cache=self._snapshots)
         return builder.check_intervals()
 
     def execute(
@@ -158,7 +160,10 @@ class SQLMeshExecutor:
 
             interrupted = False
             try:
-                result = ctx.run(**run_kwargs)
+                # SQLMesh would otherwise read and parse every snapshot of the
+                # environment to run this one model.
+                with scoped_to_task(ctx, env, task.model_fqn):
+                    result = ctx.run(**run_kwargs)
             except SystemExit as exit_request:
                 # exit_on_env_update makes SQLMesh exit when a plan changes the
                 # environment mid-run. Anything else that exits is the model's
