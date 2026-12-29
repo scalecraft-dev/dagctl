@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from .config import ExecutorConfig
-from .dispatcher import Dispatcher, InProcessDispatcher, batch_tasks
+from .dispatcher import DispatchRejectedError, Dispatcher, InProcessDispatcher, batch_tasks
 from .events import Event, EventData, EventHandler, RunEventData, StaleEventData, TaskEventData
 from .executor import Executor
 from .models import IntervalTask, RunResult, TaskResult, TaskState, make_task_id
@@ -64,6 +64,9 @@ class Runner:
         self._in_flight: dict[str, list[IntervalTask]] = {}
         self._in_flight_lock = threading.Lock()
         self._health_state = None
+        # Set by the signal handler; acted on by the main loop, which is the
+        # only place that may take _in_flight_lock or call the dispatcher.
+        self._cancel_in_flight_on_stop = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -275,8 +278,16 @@ class Runner:
         calling this — run_pipeline() does so for `--dispatch k8s --once`.
         """
         start_time = time.monotonic()
+        self._touch_liveness()
 
         self._reconcile_k8s_jobs()
+        if not self._drain_reconciled_jobs():
+            # Asked to stop while Jobs from before the restart were still
+            # running. They are left running for the next scheduler.
+            return RunResult(
+                run_id="", status="idle", summary={},
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+            )
 
         recovered = self._recover_stale_k8s()
         if recovered:
@@ -287,11 +298,14 @@ class Runner:
             data=RunEventData(phase="checking"),
         )
 
+        self._touch_liveness()
         tasks = self._executor.check_intervals(
             self._config.project_path, self._config.environment
         )
+        self._touch_liveness()
 
-        if not tasks:
+        # Asked to stop while checking: do not record a run that will not execute.
+        if not tasks or not self._running.is_set():
             duration_ms = int((time.monotonic() - start_time) * 1000)
             return RunResult(
                 run_id="", status="idle", summary={}, duration_ms=duration_ms
@@ -317,8 +331,6 @@ class Runner:
             data=RunEventData(phase="executing"),
         )
 
-        with self._in_flight_lock:
-            self._in_flight = {}
         self._cycle_active.set()
         heartbeat_thread = self._start_heartbeat()
 
@@ -391,6 +403,24 @@ class Runner:
                                         claimed, run_id, self._config,
                                         job_name=job_name,
                                     )
+                                except DispatchRejectedError as rejected:
+                                    logger.error(
+                                        "Dispatch rejected, failing %d tasks: %s",
+                                        len(claimed), rejected,
+                                    )
+                                    self._process_results(
+                                        run_id,
+                                        claimed,
+                                        {
+                                            t.task_id: TaskResult(
+                                                task_id=t.task_id,
+                                                status="failed",
+                                                error_message=str(rejected),
+                                            )
+                                            for t in claimed
+                                        },
+                                    )
+                                    continue
                                 except Exception:
                                     logger.error(
                                         "Dispatch failed, reverting %d tasks to PENDING",
@@ -424,13 +454,18 @@ class Runner:
         finally:
             self._cycle_active.clear()
             heartbeat_thread.join(timeout=5)
-            with self._in_flight_lock:
-                self._in_flight = {}
+            self._release_in_flight()
 
         duration_ms = int((time.monotonic() - start_time) * 1000)
         summary = self._scheduler.get_run_summary(run_id)
         summary_dict = {k.value: v for k, v in summary.items()}
-        status = "failed" if self._scheduler.has_failures(run_id) else "completed"
+        if not self._scheduler.is_run_complete(run_id):
+            # Stopped part-way: tasks are still pending or running.
+            status = "interrupted"
+        elif self._scheduler.has_failures(run_id):
+            status = "failed"
+        else:
+            status = "completed"
 
         self._emit(
             event_type="run.completed",
@@ -471,6 +506,7 @@ class Runner:
         health_state = HealthState(
             poll_interval_seconds=self._config.poll_interval_seconds,
             startup_grace_seconds=5 * self._config.leader_lease_duration_seconds,
+            liveness_timeout_seconds=self._config.health_liveness_timeout_seconds,
         )
         self._health_state = health_state
         health_server = HealthServer(self._config.health_port, health_state)
@@ -603,9 +639,28 @@ class Runner:
 
         for dispatch_id, (job_name, task_ids, is_complete) in discovered.items():
             tasks = self._scheduler.get_tasks_by_ids(task_ids)
-            running_tasks = [t for t in tasks if t.state == TaskState.RUNNING]
+            # Only tasks this Job is the current attempt for. A finished Job
+            # from an earlier attempt lingers until its TTL and names the same
+            # task ids as the retry that is running now; its old outcome must
+            # not be applied to the retry.
+            running_tasks = [
+                t for t in tasks
+                if t.state == TaskState.RUNNING and t.job_name == job_name
+            ]
 
             if not running_tasks:
+                if not is_complete:
+                    # A live Job of ours that the state database cannot
+                    # account for (lost or fresh database, superseded
+                    # attempt). It is still writing to the warehouse, so wait
+                    # for it; there is nothing to record when it finishes.
+                    logger.warning(
+                        "Job %s is running but not tracked in state; "
+                        "waiting for it before planning", job_name,
+                    )
+                    with self._in_flight_lock:
+                        self._in_flight[dispatch_id] = []
+                    running_count += 1
                 continue
 
             if not is_complete:
@@ -637,6 +692,74 @@ class Runner:
                 "Reconciliation: %d running Jobs resumed, %d completed Jobs processed",
                 running_count, completed_processed,
             )
+
+    def _drain_reconciled_jobs(self) -> bool:
+        """Wait for Jobs that outlived the previous scheduler to finish.
+
+        A new run is only planned once they are done: their intervals are still
+        missing while they execute, so planning now would run the same model
+        intervals a second time, concurrently. Results are recorded against the
+        run each task belongs to. Returns False if asked to stop first.
+        """
+        with self._in_flight_lock:
+            if not self._in_flight:
+                return True
+            waiting = len(self._in_flight)
+        logger.info("Waiting for %d Job(s) from before the restart", waiting)
+        self._emit(
+            event_type="run.phase_changed",
+            data=RunEventData(phase="draining", summary={"jobs_running": waiting}),
+        )
+
+        self._cycle_active.set()
+        heartbeat_thread = self._start_heartbeat()
+        try:
+            while self._running.is_set():
+                with self._in_flight_lock:
+                    active_ids = list(self._in_flight)
+                if not active_ids:
+                    return True
+                for dispatch_id in active_ids:
+                    status = self._dispatcher.poll(dispatch_id)
+                    if status.is_complete:
+                        with self._in_flight_lock:
+                            tasks = self._in_flight.pop(dispatch_id, [])
+                        if tasks:
+                            self._process_results(
+                                tasks[0].run_id, tasks, status.results
+                            )
+                self._touch_liveness()
+                with self._in_flight_lock:
+                    if not self._in_flight:
+                        return True
+                self._interruptible_sleep(2)
+            return False
+        finally:
+            self._cycle_active.clear()
+            heartbeat_thread.join(timeout=5)
+            if self._running.is_set():
+                with self._in_flight_lock:
+                    self._in_flight = {}
+            else:
+                self._release_in_flight()
+
+    def _release_in_flight(self) -> None:
+        """Stop tracking in-flight Jobs, cancelling them only if asked to.
+
+        Runs on the main thread. On an interactive interrupt the Jobs are
+        deleted; on termination (a rollout, a node drain) they keep running and
+        the next scheduler picks them up through reconciliation.
+        """
+        with self._in_flight_lock:
+            dispatch_ids = list(self._in_flight)
+            self._in_flight = {}
+        if self._cancel_in_flight_on_stop:
+            for dispatch_id in dispatch_ids:
+                self._dispatcher.cancel(dispatch_id)
+
+    def _touch_liveness(self) -> None:
+        if self._health_state is not None:
+            self._health_state.touch()
 
     def _recover_stale_k8s(self) -> list[str]:
         """K8s-aware stale recovery. Checks Job status before reverting."""
@@ -735,15 +858,21 @@ class Runner:
         for _ in range(seconds):
             if not self._running.is_set():
                 break
+            self._touch_liveness()
             time.sleep(1)
 
     def _handle_sigint(self, signum, frame) -> None:
-        logger.info("SIGINT received, shutting down after current task...")
+        # Only set flags here. This runs on the main thread between bytecodes,
+        # possibly while the main loop holds _in_flight_lock; taking the lock
+        # or calling the Kubernetes API from the handler can deadlock.
+        if signum == signal.SIGTERM:
+            # Sent by Kubernetes on every rollout, config change and node
+            # drain. Worker Jobs keep running; the next scheduler resumes them.
+            logger.info("SIGTERM received, stopping. Running Jobs are left to finish.")
+        else:
+            logger.info("SIGINT received, stopping and cancelling running Jobs...")
+            self._cancel_in_flight_on_stop = True
         self._running.clear()
-        with self._in_flight_lock:
-            dispatch_ids = list(self._in_flight)
-        for dispatch_id in dispatch_ids:
-            self._dispatcher.cancel(dispatch_id)
 
     def _emit(
         self,

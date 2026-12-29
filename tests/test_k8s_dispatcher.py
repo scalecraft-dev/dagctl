@@ -123,7 +123,7 @@ class TestK8sDispatcherPoll:
         job_status = MagicMock()
         job_status.status.completion_time = None
         job_status.status.conditions = None
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         status = dispatcher.poll(dispatch_id)
         assert not status.is_complete
@@ -139,7 +139,7 @@ class TestK8sDispatcherPoll:
         job_status = MagicMock()
         job_status.status.completion_time = "2026-01-01T00:00:00Z"
         job_status.status.conditions = None
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         pod = MagicMock()
         pod.metadata.name = "dagctl-abc-xyz"
@@ -174,7 +174,7 @@ class TestK8sDispatcherPoll:
         job_status = MagicMock()
         job_status.status.completion_time = "2026-01-01T00:00:00Z"
         job_status.status.conditions = None
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         pod = MagicMock()
         pod.metadata.name = "dagctl-abc-xyz"
@@ -206,7 +206,7 @@ class TestK8sDispatcherPoll:
         job_status = MagicMock()
         job_status.status.completion_time = "2026-01-01T00:00:00Z"
         job_status.status.conditions = None
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         pod_list = MagicMock()
         pod_list.items = []
@@ -246,7 +246,7 @@ class TestFailureReasonExtraction:
         failed_cond.status = "True"
         failed_cond.reason = "BackoffLimitExceeded"
         job_status.status.conditions = [failed_cond]
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         cs = MagicMock()
         cs.state.terminated.reason = "OOMKilled"
@@ -280,7 +280,7 @@ class TestFailureReasonExtraction:
         failed_cond.status = "True"
         failed_cond.reason = "BackoffLimitExceeded"
         job_status.status.conditions = [failed_cond]
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         cs = MagicMock()
         cs.state.terminated = None
@@ -314,7 +314,7 @@ class TestFailureReasonExtraction:
         failed_cond.status = "True"
         failed_cond.reason = "DeadlineExceeded"
         job_status.status.conditions = [failed_cond]
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         pod_list = MagicMock()
         pod_list.items = []
@@ -340,7 +340,7 @@ class TestFailureReasonExtraction:
         failed_cond.status = "True"
         failed_cond.reason = "BackoffLimitExceeded"
         job_status.status.conditions = [failed_cond]
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         pod = MagicMock()
         pod.metadata.name = "dagctl-abc-xyz"
@@ -366,7 +366,7 @@ class TestCheckJobAlive:
         job_status = MagicMock()
         job_status.status.completion_time = None
         job_status.status.conditions = None
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         assert dispatcher.check_job_alive("dagctl-abc12345") == "running"
 
@@ -379,7 +379,7 @@ class TestCheckJobAlive:
         job_status = MagicMock()
         job_status.status.completion_time = "2026-01-01T00:00:00Z"
         job_status.status.conditions = None
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         assert dispatcher.check_job_alive("dagctl-abc12345") == "completed"
 
@@ -395,7 +395,7 @@ class TestCheckJobAlive:
         failed_cond.type = "Failed"
         failed_cond.status = "True"
         job_status.status.conditions = [failed_cond]
-        mock_k8s["batch_api"].read_namespaced_job_status.return_value = job_status
+        mock_k8s["batch_api"].read_namespaced_job.return_value = job_status
 
         assert dispatcher.check_job_alive("dagctl-abc12345") == "completed"
 
@@ -405,7 +405,7 @@ class TestCheckJobAlive:
         config = _make_config()
         dispatcher = K8sDispatcher(config)
 
-        mock_k8s["batch_api"].read_namespaced_job_status.side_effect = ApiException(status=404)
+        mock_k8s["batch_api"].read_namespaced_job.side_effect = ApiException(status=404)
 
         assert dispatcher.check_job_alive("dagctl-gone") == "not_found"
 
@@ -415,7 +415,7 @@ class TestCheckJobAlive:
         config = _make_config()
         dispatcher = K8sDispatcher(config)
 
-        mock_k8s["batch_api"].read_namespaced_job_status.side_effect = ApiException(status=500)
+        mock_k8s["batch_api"].read_namespaced_job.side_effect = ApiException(status=500)
 
         with pytest.raises(ApiException):
             dispatcher.check_job_alive("dagctl-abc12345")
@@ -527,7 +527,9 @@ class TestReconcile:
         assert job_name == "dagctl-ccc"
         assert task_ids == ["t1"]
 
-    def test_api_failure_returns_empty(self, mock_k8s):
+    def test_api_failure_is_not_reported_as_no_jobs(self, mock_k8s):
+        """A failed list must not look like an empty namespace: the scheduler
+        would plan over Jobs that are still running."""
         from dagctl._k8s.jobs import K8sDispatcher, ApiException
 
         config = _make_config()
@@ -535,8 +537,8 @@ class TestReconcile:
 
         mock_k8s["batch_api"].list_namespaced_job.side_effect = ApiException(status=500)
 
-        discovered = dispatcher.reconcile()
-        assert discovered == {}
+        with pytest.raises(ApiException):
+            dispatcher.reconcile()
 
     def test_mixed_running_and_completed(self, mock_k8s):
         from dagctl._k8s.jobs import K8sDispatcher

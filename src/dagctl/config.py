@@ -16,6 +16,11 @@ class ExecutorConfig:
     event_handler: EventHandler = field(default_factory=JSONEventHandler)
     db_path: Path | None = None
 
+    # Identifies this scheduler's Jobs among others in the same namespace, so
+    # that after a restart it waits for its own surviving Jobs and nobody
+    # else's. Defaults to a value derived from the environment and project path.
+    scheduler_id: str | None = None
+
     # Phase 2 fields
     dispatch_mode: str = "in-process"
     max_concurrent_jobs: int = 4
@@ -43,6 +48,9 @@ class ExecutorConfig:
 
     # Phase 3 fields — health
     health_port: int = 8080
+    # /healthz reports failure after this long without progress from the main
+    # loop. Must exceed the time to load the project and check its intervals.
+    health_liveness_timeout_seconds: int = 900
 
 
 class ConfigError(Exception):
@@ -78,6 +86,12 @@ def validate_dispatch(config: "ExecutorConfig") -> None:
     Kept as an explicit call (not __post_init__) so partial configs can still be
     constructed directly — e.g. in tests — and validated only when a run starts.
     """
+    timeout = config.health_liveness_timeout_seconds
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ConfigError(
+            "health.liveness_timeout_seconds must be a positive number of seconds "
+            f"(got {timeout!r})."
+        )
     if config.dispatch_mode != "k8s":
         return
     missing = [
