@@ -82,9 +82,17 @@ class K8sDispatcher:
             "dagctl.io/project-path": self._config.project_path,
         }
 
+        cfg = self._config
+        # dagctl's own labels win: restart reconciliation finds Jobs by them.
+        pod_labels = {**cfg.k8s_pod_labels, **labels}
+
         container = k8s_client.V1Container(
             name="worker",
             image=self._image,
+            image_pull_policy=cfg.k8s_image_pull_policy,
+            env_from=cfg.k8s_worker_env_from or None,
+            volume_mounts=cfg.k8s_volume_mounts or None,
+            security_context=cfg.k8s_container_security_context,
             env=[
                 k8s_client.V1EnvVar(name="DAGCTL_TASKS", value=tasks_json),
                 k8s_client.V1EnvVar(
@@ -123,11 +131,23 @@ class K8sDispatcher:
                 active_deadline_seconds=self._config.k8s_active_deadline_seconds,
                 ttl_seconds_after_finished=self._config.k8s_ttl_seconds_after_finished,
                 template=k8s_client.V1PodTemplateSpec(
-                    metadata=k8s_client.V1ObjectMeta(labels=labels),
+                    metadata=k8s_client.V1ObjectMeta(
+                        labels=pod_labels,
+                        annotations=cfg.k8s_pod_annotations or None,
+                    ),
                     spec=k8s_client.V1PodSpec(
                         service_account_name=self._service_account,
                         restart_policy="Never",
                         containers=[container],
+                        init_containers=cfg.k8s_init_containers or None,
+                        volumes=cfg.k8s_volumes or None,
+                        node_selector=cfg.k8s_node_selector or None,
+                        tolerations=cfg.k8s_tolerations or None,
+                        affinity=cfg.k8s_affinity,
+                        security_context=cfg.k8s_pod_security_context,
+                        image_pull_secrets=[
+                            {"name": name} for name in cfg.k8s_image_pull_secrets
+                        ] or None,
                     ),
                 ),
             ),
