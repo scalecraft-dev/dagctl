@@ -202,6 +202,20 @@ health:
 (`app.kubernetes.io/name`, `app.kubernetes.io/managed-by`, `dagctl.io/*`).
 A pod template key of the wrong type stops `dagctl run` with an error naming
 the key.
+## Cleanup (janitor)
+
+`dagctl run` does not remove expired environments or old model versions, so a
+slow cleanup can never hold up scheduling. Run the janitor separately, on a
+schedule:
+
+```bash
+dagctl janitor --project-path .
+```
+
+It removes only what has passed its time-to-live (for SQLMesh: expired
+environments and the physical tables no environment references any more). It
+exits non-zero if the cleanup fails. On Kubernetes, run it as a daily CronJob
+using the same image, service account and credentials as the worker pods.
 
 ## Dispatch Modes
 
