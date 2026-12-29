@@ -43,6 +43,9 @@ class ExecutorConfig:
 
     # Phase 3 fields — health
     health_port: int = 8080
+    # /healthz reports failure after this long without progress from the main
+    # loop. Must exceed the time to load the project and check its intervals.
+    health_liveness_timeout_seconds: int = 900
 
 
 class ConfigError(Exception):

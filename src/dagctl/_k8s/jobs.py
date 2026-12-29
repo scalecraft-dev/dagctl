@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from uuid import uuid4
 
 try:
@@ -16,7 +17,7 @@ except ImportError as _e:
 
 from .._result_parser import parse_results
 from ..config import ExecutorConfig
-from ..dispatcher import DispatchStatus
+from ..dispatcher import DispatchRejectedError, DispatchStatus
 from ..models import IntervalTask, TaskResult
 
 logger = logging.getLogger(__name__)
@@ -31,10 +32,37 @@ def _load_k8s_config() -> None:
         k8s_config.load_kube_config()
 
 
-def _truncate_label(value: str) -> str:
-    if len(value) <= _LABEL_MAX_LENGTH:
-        return value
-    return value[-_LABEL_MAX_LENGTH:]
+_LABEL_INVALID_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_LABEL_EDGE_CHARS = "._-"
+
+# Job creation errors that are worth submitting again unchanged: a name
+# collision, throttling, and server-side faults. Anything else in the 4xx range
+# means Kubernetes will keep refusing this exact Job.
+_RETRYABLE_CREATE_STATUSES = {408, 409, 429}
+
+
+def _label_value(value: str) -> str:
+    """Make an arbitrary string a valid Kubernetes label value.
+
+    Label values allow only alphanumerics, '-', '_' and '.', at most 63
+    characters, starting and ending with an alphanumeric. Model names are
+    typically quoted ('"db"."schema"."model"'), so they never qualify as-is.
+    The result is for selecting and reading, not for identity: the exact value
+    is kept in an annotation.
+    """
+    cleaned = _LABEL_INVALID_CHARS.sub("_", value).strip(_LABEL_EDGE_CHARS)
+    if len(cleaned) > _LABEL_MAX_LENGTH:
+        cleaned = cleaned[-_LABEL_MAX_LENGTH:].strip(_LABEL_EDGE_CHARS)
+    return cleaned
+
+
+def _api_error_message(exc: ApiException) -> str:
+    """The API server's own explanation, which says which field or rule failed."""
+    try:
+        message = json.loads(exc.body or "").get("message")
+    except (TypeError, ValueError, AttributeError):
+        message = None
+    return message or exc.reason or "no details returned"
 
 
 class K8sDispatcher:
@@ -72,11 +100,12 @@ class K8sDispatcher:
         labels = {
             "app.kubernetes.io/name": "dagctl-worker",
             "app.kubernetes.io/managed-by": "dagctl",
-            "dagctl.io/run-id": _truncate_label(run_id),
-            "dagctl.io/batch-id": _truncate_label(dispatch_id),
-            "dagctl.io/model-fqn": _truncate_label(model_fqn),
+            "dagctl.io/run-id": _label_value(run_id),
+            "dagctl.io/batch-id": _label_value(dispatch_id),
+            "dagctl.io/model-fqn": _label_value(model_fqn),
         }
         annotations = {
+            "dagctl.io/model-fqn": model_fqn,
             "dagctl.io/task-ids": ",".join(task_ids),
             "dagctl.io/environment": self._config.environment,
             "dagctl.io/project-path": self._config.project_path,
@@ -133,9 +162,18 @@ class K8sDispatcher:
             ),
         )
 
-        self._batch_api.create_namespaced_job(
-            namespace=self._namespace, body=job
-        )
+        try:
+            self._batch_api.create_namespaced_job(
+                namespace=self._namespace, body=job
+            )
+        except ApiException as e:
+            status = e.status or 0
+            if 400 <= status < 500 and status not in _RETRYABLE_CREATE_STATUSES:
+                raise DispatchRejectedError(
+                    f"Kubernetes rejected Job '{job_name}' (HTTP {status}): "
+                    f"{_api_error_message(e)}"
+                ) from e
+            raise
         self._dispatches[dispatch_id] = (job_name, task_ids)
         logger.info("Created K8s Job %s with %d tasks", job_name, len(tasks))
         return dispatch_id
@@ -147,7 +185,7 @@ class K8sDispatcher:
         job_name, task_ids = self._dispatches[dispatch_id]
 
         try:
-            job = self._batch_api.read_namespaced_job_status(
+            job = self._batch_api.read_namespaced_job(
                 name=job_name, namespace=self._namespace
             )
         except ApiException as e:
@@ -202,7 +240,7 @@ class K8sDispatcher:
     def check_job_alive(self, job_name: str) -> str:
         """Check single Job status. Returns 'running', 'completed', or 'not_found'."""
         try:
-            job = self._batch_api.read_namespaced_job_status(
+            job = self._batch_api.read_namespaced_job(
                 name=job_name, namespace=self._namespace
             )
         except ApiException as e:
@@ -337,7 +375,7 @@ class K8sDispatcher:
 
     def _extract_failure_reason(self, job_name: str) -> str:
         try:
-            job = self._batch_api.read_namespaced_job_status(
+            job = self._batch_api.read_namespaced_job(
                 name=job_name, namespace=self._namespace
             )
         except ApiException:

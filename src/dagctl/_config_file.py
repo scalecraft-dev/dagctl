@@ -105,6 +105,10 @@ def apply_config_to_kwargs(
     if isinstance(health_section, dict):
         if "port" in health_section:
             result["health_port"] = health_section["port"]
+        if "liveness_timeout_seconds" in health_section:
+            result["health_liveness_timeout_seconds"] = health_section[
+                "liveness_timeout_seconds"
+            ]
 
     k8s_for_env = raw.get("k8s", {})
     if isinstance(k8s_for_env, dict) and "worker_env" in k8s_for_env:
@@ -142,7 +146,7 @@ _KNOWN_LEADER_KEYS = {
     "enabled", "lease_name", "lease_duration", "renew_deadline", "retry_period",
 }
 
-_KNOWN_HEALTH_KEYS = {"port"}
+_KNOWN_HEALTH_KEYS = {"port", "liveness_timeout_seconds"}
 
 
 def _warn_unknown_keys(raw: dict[str, Any]) -> None:

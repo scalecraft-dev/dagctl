@@ -165,6 +165,10 @@ leader_election:              # for a multi-replica daemon
 
 health:
   port: 8080
+  # /healthz fails after this long without progress. Loading the project and
+  # checking intervals is one uninterrupted step, so set this above the time
+  # that takes for your project.
+  liveness_timeout_seconds: 900
 ```
 
 ## Dispatch Modes
@@ -177,6 +181,20 @@ runner polls Job status, reconciles in-flight Jobs on restart, recovers stale
 tasks, and (optionally) uses leader election so multiple daemon replicas
 coordinate. Requires `pip install 'dagctl[k8s]'` and `namespace`, `image`, and
 `service_account` set in `dagctl.yaml` (or via flags).
+
+### Restarts and shutdown in `k8s` mode
+
+- **SIGTERM** (a rollout, a config change, a node drain) stops the scheduler
+  and leaves worker Jobs running. **SIGINT** (Ctrl-C) stops it and deletes
+  the Jobs it started.
+- On start, the scheduler finds Jobs that are still running from before and
+  waits for them to finish before it plans anything new. This is what keeps a
+  restart from running the same model interval twice at once; it also means
+  new work waits behind those Jobs.
+- If Kubernetes refuses a Job outright (invalid spec, forbidden, missing
+  namespace), the tasks in it fail with the API server's message, subject to
+  the normal retry limit. Throttling, name conflicts and server errors are
+  retried.
 
 ## Writing an Executor Plugin
 
