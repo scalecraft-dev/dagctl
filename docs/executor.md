@@ -133,6 +133,7 @@ override file values. Unrecognized keys are logged as warnings.
 
 ```yaml
 # Dispatch mode: "in-process" (default) or "k8s"
+scheduler_id: my-project-prod   # optional; identifies this scheduler's Jobs
 dispatch: in-process
 
 execution:
@@ -240,12 +241,20 @@ coordinate. Requires `pip install 'dagctl[k8s]'` and `namespace`, `image`, and
 ### Restarts and shutdown in `k8s` mode
 
 - **SIGTERM** (a rollout, a config change, a node drain) stops the scheduler
-  and leaves worker Jobs running. **SIGINT** (Ctrl-C) stops it and deletes
-  the Jobs it started.
-- On start, the scheduler finds Jobs that are still running from before and
-  waits for them to finish before it plans anything new. This is what keeps a
-  restart from running the same model interval twice at once; it also means
-  new work waits behind those Jobs.
+  and leaves worker Jobs running. In the continuous daemon, **SIGINT**
+  (Ctrl-C) stops it and deletes the Jobs it started; with `--once`, Ctrl-C
+  leaves them running.
+- On start, the scheduler lists its own Jobs (label `dagctl.io/scheduler`)
+  and waits for any that are still running before it plans anything new, even
+  if its state database has no record of them. This is what keeps a restart
+  from running the same model interval twice at once; it also means new work
+  waits behind those Jobs. If the Jobs cannot be listed, the scheduler exits
+  and is restarted, and never plans on a failed lookup.
+- Results of surviving Jobs are only recorded if the state database survived
+  too. Keep `.dagctl/state.db` on persistent storage.
+- Two schedulers in one namespace must have different identities. The
+  identity defaults to a hash of the environment and project path; set
+  `scheduler_id` in `dagctl.yaml` when those are the same for both.
 - If Kubernetes refuses a Job outright (invalid spec, forbidden, missing
   namespace), the tasks in it fail with the API server's message, subject to
   the normal retry limit. Throttling, name conflicts and server errors are

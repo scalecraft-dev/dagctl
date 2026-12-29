@@ -51,6 +51,7 @@ def apply_config_to_kwargs(
 
     top_level_map = {
         "dispatch": "dispatch_mode",
+        "scheduler_id": "scheduler_id",
     }
     for yaml_key, config_key in top_level_map.items():
         if yaml_key in raw:
@@ -187,7 +188,7 @@ def _pod_template_kwargs(k8s_section: dict[str, Any]) -> dict[str, Any]:
 
 
 _KNOWN_TOP_LEVEL_KEYS = {
-    "dispatch", "environment", "project_path", "executor",
+    "dispatch", "environment", "project_path", "executor", "scheduler_id",
     "k8s", "execution", "leader_election", "health",
 }
 

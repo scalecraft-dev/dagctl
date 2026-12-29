@@ -527,7 +527,9 @@ class TestReconcile:
         assert job_name == "dagctl-ccc"
         assert task_ids == ["t1"]
 
-    def test_api_failure_returns_empty(self, mock_k8s):
+    def test_api_failure_is_not_reported_as_no_jobs(self, mock_k8s):
+        """A failed list must not look like an empty namespace: the scheduler
+        would plan over Jobs that are still running."""
         from dagctl._k8s.jobs import K8sDispatcher, ApiException
 
         config = _make_config()
@@ -535,8 +537,8 @@ class TestReconcile:
 
         mock_k8s["batch_api"].list_namespaced_job.side_effect = ApiException(status=500)
 
-        discovered = dispatcher.reconcile()
-        assert discovered == {}
+        with pytest.raises(ApiException):
+            dispatcher.reconcile()
 
     def test_mixed_running_and_completed(self, mock_k8s):
         from dagctl._k8s.jobs import K8sDispatcher

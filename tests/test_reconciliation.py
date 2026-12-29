@@ -12,7 +12,6 @@ from dagctl.models import IntervalTask, TaskResult, TaskState
 from dagctl.runner import Runner
 from dagctl.scheduler import DependencyScheduler
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -191,8 +190,12 @@ class TestReconcileK8sJobs:
         assert tasks[0].state == TaskState.FAILED
         assert "No result received" in tasks[0].error_message
 
-    def test_skips_terminal_tasks(self, backend, scheduler):
-        """Tasks already terminal -> Job skipped (orphaned)."""
+    def test_live_job_with_only_terminal_tasks_is_waited_for_without_tasks(
+        self, backend, scheduler
+    ):
+        """A Job that is still running is waited for even when state has
+        nothing left to record against it; planning beside it could run its
+        intervals a second time."""
         t1 = _make_task("t1")
         scheduler.store_run("run1", [t1])
         scheduler.claim_tasks("run1", ["t1"], "job-a")
@@ -207,7 +210,7 @@ class TestReconcileK8sJobs:
 
         runner._reconcile_k8s_jobs()
 
-        assert len(runner._in_flight) == 0
+        assert runner._in_flight == {d1: []}
 
     def test_task_ids_not_in_db(self, backend, scheduler):
         """K8s annotation has task_id not in DB -> those are skipped."""

@@ -271,3 +271,196 @@ def test_rejected_job_fails_the_task_with_the_reason_instead_of_retrying_forever
     (failed,) = events.of("task.failed")
     assert "HTTP 422" in failed.data.error_message
     assert events.of("task.started") == []
+
+
+# ---------------------------------------------------------------------------
+# Restart cases where the surviving Job is not the simple "never failed" one
+# ---------------------------------------------------------------------------
+
+
+def _retried_task_running_as(backend, cluster, *, first_listed: str):
+    """One task whose first attempt (job-a) failed and whose retry (job-b) is
+    running. The failed Job is still in the cluster, as it is until its TTL."""
+    scheduler = DependencyScheduler(backend)
+    task = IntervalTask(
+        task_id="task-1", run_id="old-run", model_fqn=MODEL,
+        interval_start_ms=0, interval_end_ms=3_600_000,
+        state=TaskState.PENDING, dependencies=frozenset(), max_retries=3,
+    )
+    scheduler.store_run("old-run", [task])
+    scheduler.claim_tasks("old-run", ["task-1"], "job-a")
+    assert scheduler.mark_failed(
+        "old-run", "task-1", TaskResult(task_id="task-1", status="failed")
+    ) is True
+    scheduler.claim_tasks("old-run", ["task-1"], "job-b")
+
+    failed = {
+        "task_ids": ["task-1"], "complete": True,
+        "results": {"task-1": TaskResult(task_id="task-1", status="failed")},
+    }
+    running = {"task_ids": ["task-1"], "complete": False, "results": {}}
+    order = [("job-a", failed), ("job-b", running)]
+    if first_listed == "job-b":
+        order.reverse()
+    cluster.jobs.update(order)
+
+
+@pytest.mark.parametrize("first_listed", ["job-a", "job-b"])
+def test_restart_during_a_retry_waits_for_the_retry_and_keeps_its_result(backend, first_listed):
+    cluster = FakeCluster()
+    _retried_task_running_as(backend, cluster, first_listed=first_listed)
+    executor = Executor()
+
+    runner = _runner(backend, FakeK8sDispatcher(cluster), executor)
+    cycle = _start_cycle(runner)
+    time.sleep(3)
+
+    assert cluster.created == [], "the interval was started again beside its running retry"
+    assert executor.check_calls == 0
+    (task,) = backend.get_tasks_by_ids(["task-1"])
+    assert task.state == TaskState.RUNNING and task.job_name == "job-b"
+
+    executor.missing = False
+    cluster.finish("job-b")
+    _join(cycle)
+
+    (task,) = backend.get_tasks_by_ids(["task-1"])
+    assert task.state == TaskState.SUCCEEDED
+    assert cluster.created == []
+
+
+def test_restart_with_a_lost_state_database_still_waits_for_live_jobs(backend):
+    cluster = FakeCluster()
+    cluster.jobs["dagctl-survivor"] = {
+        "task_ids": ["unknown-to-this-database"], "complete": False, "results": {},
+    }
+    executor = Executor()
+
+    runner = _runner(backend, FakeK8sDispatcher(cluster), executor)
+    cycle = _start_cycle(runner)
+    time.sleep(3)
+
+    assert cluster.created == [], "planned over a live Job it had no record of"
+    assert executor.check_calls == 0
+
+    executor.missing = False
+    cluster.finish("dagctl-survivor")
+    _join(cycle)
+
+    assert executor.check_calls == 1
+    assert cluster.created == []
+
+
+def test_finished_jobs_with_no_record_do_not_hold_up_planning(backend):
+    cluster = FakeCluster()
+    cluster.jobs["dagctl-old"] = {"task_ids": ["gone"], "complete": True, "results": {}}
+    executor = Executor()
+    executor.missing = False
+    runner = _runner(backend, FakeK8sDispatcher(cluster), executor)
+    runner.enable()
+
+    assert runner.run_once_k8s().status == "idle"
+    assert executor.check_calls == 1
+
+
+def test_failed_job_listing_stops_the_cycle_before_anything_is_planned(backend):
+    class ListFails(FakeK8sDispatcher):
+        def reconcile(self):
+            raise RuntimeError("503 from the API server")
+
+    cluster = FakeCluster()
+    executor = Executor()
+    runner = _runner(backend, ListFails(cluster), executor)
+    runner.enable()
+
+    with pytest.raises(RuntimeError, match="503"):
+        runner.run_once_k8s()
+
+    assert executor.check_calls == 0
+    assert cluster.created == []
+
+
+def test_sigint_while_waiting_for_surviving_jobs_cancels_them(backend):
+    cluster = FakeCluster()
+    executor = Executor()
+    first = _runner(backend, FakeK8sDispatcher(cluster), executor)
+    cycle = _start_cycle(first)
+    _wait_for(lambda: len(cluster.jobs) == 1)
+    first._handle_sigint(signal.SIGTERM, None)
+    _join(cycle)
+
+    second = _runner(backend, FakeK8sDispatcher(cluster), executor)
+    cycle = _start_cycle(second)
+    time.sleep(1)
+    second._handle_sigint(signal.SIGINT, None)
+    _join(cycle)
+
+    assert cluster.jobs == {}
+    assert cluster.deleted == cluster.created
+
+
+def test_stopped_run_is_reported_as_interrupted_not_completed(backend):
+    cluster = FakeCluster()
+    events = Events()
+    runner = _runner(backend, FakeK8sDispatcher(cluster), Executor(), events=events)
+    cycle = _start_cycle(runner)
+    _wait_for(lambda: len(cluster.jobs) == 1)
+
+    runner._handle_sigint(signal.SIGTERM, None)
+    _join(cycle)
+
+    (completed,) = events.of("run.completed")
+    assert completed.data.status == "interrupted"
+
+
+def test_stop_requested_during_interval_check_records_no_run(backend):
+    events = Events()
+    cluster = FakeCluster()
+
+    class StopsDuringCheck(Executor):
+        def check_intervals(self, project_path, environment):
+            tasks = super().check_intervals(project_path, environment)
+            runner._handle_sigint(signal.SIGTERM, None)
+            return tasks
+
+    runner = _runner(backend, FakeK8sDispatcher(cluster), StopsDuringCheck(), events=events)
+    runner.enable()
+
+    assert runner.run_once_k8s().status == "idle"
+    assert events.of("run.started") == []
+    assert cluster.created == []
+
+
+def test_liveness_is_reported_before_the_long_interval_check_and_while_draining(backend):
+    class Health:
+        def __init__(self):
+            self.touches = 0
+
+        def touch(self):
+            self.touches += 1
+
+        def update_heartbeat(self):
+            pass
+
+    health = Health()
+    seen_at_check = []
+
+    class Recording(Executor):
+        def check_intervals(self, project_path, environment):
+            seen_at_check.append(health.touches)
+            self.missing = False
+            return super().check_intervals(project_path, environment)
+
+    cluster = FakeCluster()
+    cluster.jobs["dagctl-survivor"] = {"task_ids": ["x"], "complete": False, "results": {}}
+    runner = _runner(backend, FakeK8sDispatcher(cluster), Recording())
+    runner._health_state = health
+    cycle = _start_cycle(runner)
+    time.sleep(3)
+    touches_while_draining = health.touches
+    cluster.finish("dagctl-survivor")
+    _join(cycle)
+
+    assert touches_while_draining >= 2, "no liveness progress while waiting for Jobs"
+    assert seen_at_check and seen_at_check[0] > touches_while_draining - 1
+    assert health.touches > seen_at_check[0], "no liveness progress after the check"
