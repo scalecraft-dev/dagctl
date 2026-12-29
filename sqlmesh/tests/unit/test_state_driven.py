@@ -104,7 +104,8 @@ def late_starting_upstream_project(tmp_path):
     project = tmp_path / "project"
     (project / "models").mkdir(parents=True)
     (project / "config.yaml").write_text(
-        "gateways:\n  local:\n    connection:\n      type: duckdb\n      database: db.duckdb\n"
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        f"      database: {project / 'db.duckdb'}\n"
         "default_gateway: local\nmodel_defaults:\n  dialect: duckdb\n"
     )
     (project / "models" / "up.sql").write_text(
@@ -205,7 +206,8 @@ def unaligned_start_project(tmp_path):
     project = tmp_path / "project"
     (project / "models").mkdir(parents=True)
     (project / "config.yaml").write_text(
-        "gateways:\n  local:\n    connection:\n      type: duckdb\n      database: db.duckdb\n"
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        f"      database: {project / 'db.duckdb'}\n"
         "default_gateway: local\nmodel_defaults:\n  dialect: duckdb\n"
     )
     (project / "models" / "d.sql").write_text(
