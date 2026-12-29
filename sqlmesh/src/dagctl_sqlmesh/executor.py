@@ -180,6 +180,12 @@ class SQLMeshExecutor:
                 duration_ms=elapsed_ms,
             )
 
+    def run_janitor(self, project_path: str) -> None:
+        """Drop expired environments and snapshots (execute() always skips this)."""
+        ctx, _ = self._get_or_create_context(project_path)
+        if not ctx.run_janitor(ignore_ttl=False):
+            raise RuntimeError("SQLMesh janitor did not complete")
+
     def get_dag(self, project_path: str, environment: str) -> DAGInfo:
         ctx, _ = self._get_or_create_context(project_path)
         models = []
