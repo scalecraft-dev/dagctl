@@ -16,6 +16,7 @@ from .console import StatsCapturingConsole
 from .graph import TaskGraphBuilder
 from .sqlmesh_compat import (
     get_environment_state,
+    interval_is_recorded,
     is_execution_failure,
     reset_state_sync,
 )
@@ -77,10 +78,29 @@ class SQLMeshExecutor:
     def execute(
         self, task: IntervalTask, project_path: str, environment: str
     ) -> TaskResult:
+        """Run one model interval and report whether it is now filled.
+
+        "Succeeded" means the interval is recorded for the environment's
+        current version of the model. It does not just mean SQLMesh returned
+        without an error: SQLMesh also returns cleanly when it decides there is
+        nothing to run, or when a plan replaces the environment part-way, and
+        in neither case may the scheduler treat the interval as done.
+        """
         ctx, console = self._get_or_create_context(project_path)
         console.clear_stats()
 
         start_time = time.monotonic()
+
+        def elapsed_ms() -> int:
+            return int((time.monotonic() - start_time) * 1000)
+
+        def failed(message: str) -> TaskResult:
+            return TaskResult(
+                task_id=task.task_id,
+                status="failed",
+                error_message=message,
+                duration_ms=elapsed_ms(),
+            )
 
         try:
             env_state = get_environment_state(ctx, environment)
@@ -112,73 +132,67 @@ class SQLMeshExecutor:
                 exit_on_env_update=1,
             )
 
-            result = ctx.run(**run_kwargs)
+            environment_changed = False
+            try:
+                result = ctx.run(**run_kwargs)
+            except SystemExit:
+                # exit_on_env_update: a plan changed the environment mid-run.
+                environment_changed = True
+            except UnboundLocalError as e:
+                # Raised by some SQLMesh versions on the same condition.
+                if "completion_status" not in str(e):
+                    raise
+                environment_changed = True
+            else:
+                if is_execution_failure(result):
+                    error_msg = console.get_error(task.model_fqn)
+                    if not error_msg:
+                        error_msg = "Model execution failed — no error details captured"
+                    return failed(error_msg)
 
-            elapsed_ms = int((time.monotonic() - start_time) * 1000)
-
-            if is_execution_failure(result):
-                error_msg = console.get_error(task.model_fqn)
-                if not error_msg:
-                    error_msg = "Model execution failed — no error details captured"
-                return TaskResult(
-                    task_id=task.task_id,
-                    status="failed",
-                    error_message=error_msg,
-                    duration_ms=elapsed_ms,
-                )
-
-            rows_processed = None
-            bytes_processed = None
-            stats = console.get_stats(task.model_fqn)
-            if stats:
-                rows_processed = stats.total_rows_processed
-                bytes_processed = stats.total_bytes_processed
-
-            return TaskResult(
-                task_id=task.task_id,
-                status="succeeded",
-                duration_ms=elapsed_ms,
-                rows_processed=rows_processed,
-                bytes_processed=bytes_processed,
-            )
-
-        except SystemExit:
-            elapsed_ms = int((time.monotonic() - start_time) * 1000)
-            logger.warning(
-                f"Environment '{environment}' modified during {task.model_fqn}."
-            )
-            return TaskResult(
-                task_id=task.task_id,
-                status="succeeded",
-                error_message=f"Environment '{environment}' modified during execution",
-                duration_ms=elapsed_ms,
-            )
-
-        except UnboundLocalError as e:
-            if "completion_status" in str(e):
-                elapsed_ms = int((time.monotonic() - start_time) * 1000)
-                logger.warning(
-                    f"Environment modified during {task.model_fqn} "
-                    "(SQLMesh UnboundLocalError)."
-                )
+            if interval_is_recorded(
+                ctx,
+                environment,
+                task.model_fqn,
+                task.interval_start_ms,
+                task.interval_end_ms,
+            ):
+                rows_processed = None
+                bytes_processed = None
+                stats = console.get_stats(task.model_fqn)
+                if stats:
+                    rows_processed = stats.total_rows_processed
+                    bytes_processed = stats.total_bytes_processed
                 return TaskResult(
                     task_id=task.task_id,
                     status="succeeded",
-                    error_message=f"Environment '{environment}' modified during execution",
-                    duration_ms=elapsed_ms,
+                    duration_ms=elapsed_ms(),
+                    rows_processed=rows_processed,
+                    bytes_processed=bytes_processed,
                 )
+
+            if environment_changed:
+                logger.warning(
+                    f"Environment '{environment}' modified during {task.model_fqn}."
+                )
+                return failed(
+                    f"Environment '{environment}' was modified during execution; "
+                    f"the interval was not completed and will be planned again."
+                )
+
+            return failed(
+                "SQLMesh had nothing to run for this interval, but the interval is "
+                f"still missing in environment '{environment}'. The scheduler and "
+                "SQLMesh disagree about whether it is due."
+            )
+
+        except UnboundLocalError:
             raise
 
         except Exception as e:
-            elapsed_ms = int((time.monotonic() - start_time) * 1000)
             logger.error(f"Execution failed for {task.model_fqn}: {e}")
             logger.error(traceback.format_exc())
-            return TaskResult(
-                task_id=task.task_id,
-                status="failed",
-                error_message=str(e),
-                duration_ms=elapsed_ms,
-            )
+            return failed(str(e))
 
     def get_dag(self, project_path: str, environment: str) -> DAGInfo:
         ctx, _ = self._get_or_create_context(project_path)
