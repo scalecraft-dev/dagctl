@@ -5,15 +5,18 @@ from bisect import bisect_left, bisect_right
 from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
+from dagctl.executor import EnvironmentNotFoundError
 from dagctl.models import IntervalTask, TaskState, make_task_id
 
 from .sqlmesh_compat import (
     allows_partial_intervals,
     check_intervals_for_environment,
     clear_interval_caches,
+    environment_exists,
     is_view_model,
     model_start_ms,
     reset_state_sync,
+    snapshot_version,
 )
 from .views import compute_snapshot_dependencies
 
@@ -33,7 +36,8 @@ class TaskGraphBuilder:
             return []
         deps = compute_snapshot_dependencies(snapshots, set(raw))
         never_loaded = {name for name in raw if not snapshots[name].intervals}
-        return self._build_task_graph(raw, deps, never_loaded)
+        versions = {name: snapshot_version(snapshots[name]) for name in raw}
+        return self._build_task_graph(raw, deps, never_loaded, versions)
 
     def _get_missing_intervals(self) -> tuple[dict[str, Any], dict[str, list[Interval]]]:
         """Read the environment's snapshots and their missing intervals from state.
@@ -44,6 +48,11 @@ class TaskGraphBuilder:
         """
         clear_interval_caches()
         reset_state_sync(self._ctx)
+
+        if not environment_exists(self._ctx, self._environment):
+            raise EnvironmentNotFoundError(
+                f"Environment '{self._environment}' does not exist in SQLMesh state."
+            )
 
         results = check_intervals_for_environment(self._ctx, self._environment)
 
@@ -91,8 +100,10 @@ class TaskGraphBuilder:
         raw_intervals: dict[str, list[Interval]],
         model_dependencies: dict[str, set[str]],
         never_loaded: set[str] | None = None,
+        versions: dict[str, str] | None = None,
     ) -> list[IntervalTask]:
         never_loaded = never_loaded or set()
+        versions = versions or {}
 
         # Step 1: one task per (model, interval)
         task_ids: dict[str, dict[Interval, str]] = {}
@@ -171,6 +182,7 @@ class TaskGraphBuilder:
                         interval_end_ms=end_ms,
                         state=TaskState.PENDING,
                         dependencies=frozenset(deps_by_task[tid]),
+                        version=versions.get(model_fqn, ""),
                     )
                 )
 

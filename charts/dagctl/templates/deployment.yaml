@@ -56,6 +56,12 @@ spec:
             # Unbuffered, so events appear in `kubectl logs` as they happen.
             - name: PYTHONUNBUFFERED
               value: "1"
+            # So that `kubectl exec ... -- dagctl status` (or `logs --latest`)
+            # finds the project and the state file without flags.
+            - name: DAGCTL_PROJECT_PATH
+              value: {{ .Values.project.path | quote }}
+            - name: DAGCTL_STATE_DB
+              value: /var/lib/dagctl/state.db
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -16,12 +16,14 @@ import click
 @click.option(
     "--state-db",
     default=None,
+    envvar="DAGCTL_STATE_DB",
     type=click.Path(),
     help="Path to SQLite state database.",
 )
 @click.option(
     "--project-path",
     default=".",
+    envvar="DAGCTL_PROJECT_PATH",
     type=click.Path(exists=True),
     help="Path to the project directory.",
 )

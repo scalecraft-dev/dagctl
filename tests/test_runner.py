@@ -178,12 +178,12 @@ class TestRunOnceWithFailures:
         assert result.summary.get("succeeded", 0) == 0
 
 
-class TestRunOnceDeadlock:
-    def test_run_once_deadlock(self, scheduler):
+class TestRunBlockedByFailure:
+    def test_run_blocked_by_a_failed_task_ends_as_failed(self, scheduler):
         """
         Task A (no deps) fails with max_retries=0.
         Task B depends on A — stays PENDING forever.
-        Runner must detect deadlock and return 'deadlocked'.
+        The run must end, reported as failed with B still pending.
         """
         task_a = _make_interval_task("model_a", 0, 1000)
         # B's dependency references A's task_id (run_id="" variant — Runner remaps it)
@@ -208,8 +208,8 @@ class TestRunOnceDeadlock:
 
         result = runner.run_once()
 
-        # Deadlock: A failed, B is PENDING with no runnable path
-        assert result.status == "deadlocked"
+        assert result.status == "failed"
+        assert result.summary == {"failed": 1, "pending": 1}
         assert result.run_id != ""
 
 

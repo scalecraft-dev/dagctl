@@ -65,3 +65,14 @@ class StateBackend(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> list[IntervalTask]: ...
+
+    def get_failure_streaks(
+        self, window_seconds: int
+    ) -> dict[tuple[str, str, int, int], tuple[int, float]]:
+        """Failed runs per (model_fqn, version, interval_start_ms, interval_end_ms)
+        in the window: (count, epoch seconds of the last failure)."""
+        ...
+
+    def prune(self, older_than_seconds: int) -> int:
+        """Delete finished and abandoned tasks older than the given age."""
+        ...

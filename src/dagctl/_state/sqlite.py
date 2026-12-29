@@ -35,10 +35,13 @@ class SQLiteBackend:
                 started_at       TEXT,
                 completed_at     TEXT,
                 error_message    TEXT,
-                heartbeat_at     TEXT
+                heartbeat_at     TEXT,
+                version          TEXT NOT NULL DEFAULT '',
+                created_at       TEXT
             )
             """
         )
+        self._migrate()
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS task_dependencies (
@@ -48,7 +51,31 @@ class SQLiteBackend:
             )
             """
         )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interval_tasks_run "
+            "ON interval_tasks (run_id, state)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interval_tasks_created "
+            "ON interval_tasks (created_at)"
+        )
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns that databases created by earlier versions lack."""
+        columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(interval_tasks)")
+        }
+        if "version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE interval_tasks ADD COLUMN version TEXT NOT NULL DEFAULT ''"
+            )
+        if "created_at" not in columns:
+            self._conn.execute("ALTER TABLE interval_tasks ADD COLUMN created_at TEXT")
+            # Existing rows have no creation time; count their age from now.
+            self._conn.execute(
+                "UPDATE interval_tasks SET created_at = datetime('now') WHERE created_at IS NULL"
+            )
 
     def store_run(self, run_id: str, tasks: list[IntervalTask]) -> None:
         with self._lock:
@@ -58,8 +85,8 @@ class SQLiteBackend:
                     """
                     INSERT INTO interval_tasks
                         (task_id, run_id, model_fqn, interval_start_ms, interval_end_ms,
-                         state, attempt, max_retries)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         state, attempt, max_retries, version, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                     """,
                     [
                         (
@@ -71,6 +98,7 @@ class SQLiteBackend:
                             t.state.value,
                             t.attempt,
                             t.max_retries,
+                            t.version,
                         )
                         for t in tasks
                     ],
@@ -458,7 +486,71 @@ class SQLiteBackend:
             completed_at=row["completed_at"],
             heartbeat_at=row["heartbeat_at"],
             error_message=row["error_message"],
+            version=row["version"],
         )
+
+    def get_failure_streaks(
+        self, window_seconds: int
+    ) -> dict[tuple[str, str, int, int], tuple[int, float]]:
+        """Recent runs in which a piece of work ended failed.
+
+        Keyed by (model_fqn, version, interval_start_ms, interval_end_ms);
+        the value is (number of failed runs in the window, time of the last
+        one as epoch seconds). A task only stays in the failed state once its
+        in-run retries are used up, so each counted row is one run.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT model_fqn, version, interval_start_ms, interval_end_ms,
+                       COUNT(*) AS failures,
+                       MAX(CAST(strftime('%s', completed_at) AS INTEGER)) AS last_failed
+                FROM interval_tasks
+                WHERE state = 'failed'
+                  AND completed_at IS NOT NULL
+                  AND completed_at >= datetime('now', ?)
+                GROUP BY model_fqn, version, interval_start_ms, interval_end_ms
+                """,
+                (f"-{int(window_seconds)} seconds",),
+            ).fetchall()
+        return {
+            (
+                row["model_fqn"], row["version"],
+                row["interval_start_ms"], row["interval_end_ms"],
+            ): (row["failures"], float(row["last_failed"]))
+            for row in rows
+        }
+
+    def prune(self, older_than_seconds: int) -> int:
+        """Delete tasks created longer ago than the given age. Returns the count.
+
+        Running tasks are kept whatever their age: a Job may still report on them.
+        """
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM interval_tasks
+                    WHERE state != 'running'
+                      AND created_at IS NOT NULL
+                      AND created_at < datetime('now', ?)
+                    """,
+                    (f"-{int(older_than_seconds)} seconds",),
+                )
+                deleted = cur.rowcount
+                if deleted:
+                    self._conn.execute(
+                        """
+                        DELETE FROM task_dependencies
+                        WHERE task_id NOT IN (SELECT task_id FROM interval_tasks)
+                        """
+                    )
+                self._conn.commit()
+                return deleted
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def close(self) -> None:
         self._conn.close()

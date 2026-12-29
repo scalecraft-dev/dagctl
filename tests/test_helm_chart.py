@@ -323,7 +323,8 @@ def test_removing_a_worker_resource_setting_is_a_clear_error(tmp_path):
 def test_worker_service_account_has_no_api_token_and_scheduler_does():
     docs = _render()
 
-    assert _one(docs, "ServiceAccount", "demo-dagctl-worker")["automountServiceAccountToken"] is False
+    worker = _one(docs, "ServiceAccount", "demo-dagctl-worker")
+    assert worker["automountServiceAccountToken"] is False
     assert "automountServiceAccountToken" not in _one(docs, "ServiceAccount", "demo-dagctl")
 
 
@@ -345,7 +346,8 @@ def test_scheduler_role_covers_exactly_the_api_calls_the_dispatcher_makes():
     }
     import re
 
-    called = set(re.findall(r"\.((?:create|read|list|delete|patch|replace)_namespaced_\w+)\(", source))
+    api_call = r"\.((?:create|read|list|delete|patch|replace)_namespaced_\w+)\("
+    called = set(re.findall(api_call, source))
     assert called <= set(needed), f"unmapped Kubernetes API calls: {called - set(needed)}"
 
     role = _one(_render(), "Role")
@@ -375,3 +377,30 @@ def test_unparseable_liveness_timeout_is_rejected_by_dagctl_not_silently_zero(tm
 
     with pytest.raises(ConfigError, match="liveness_timeout_seconds"):
         _executor_config(docs)
+
+
+def test_backoff_and_retention_settings_reach_the_scheduler_config(tmp_path):
+    docs = _render(
+        values={
+            "scheduler": {
+                "failureBackoffSeconds": 60,
+                "failureBackoffMaxSeconds": 600,
+                "historyRetentionDays": 7,
+            }
+        },
+        tmp_path=tmp_path,
+    )
+    config = _executor_config(docs)
+
+    assert config.failure_backoff_seconds == 60
+    assert config.failure_backoff_max_seconds == 600
+    assert config.history_retention_days == 7
+
+
+def test_commands_run_inside_the_scheduler_pod_find_the_project_and_state():
+    container = _one(_render(), "Deployment")["spec"]["template"]["spec"]["containers"][0]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    state_arg = next(a for a in container["args"] if a.startswith("--state-db="))
+
+    assert env["DAGCTL_PROJECT_PATH"] == "/app/project"
+    assert env["DAGCTL_STATE_DB"] == state_arg.split("=", 1)[1]

@@ -33,6 +33,14 @@ class SupportsJanitor(Protocol):
         ...
 
 
+class EnvironmentNotFoundError(Exception):
+    """The target environment does not exist yet (no plan has been applied).
+
+    Raised by an executor's check_intervals. The daemon waits and checks
+    again; a one-off run reports it as an error.
+    """
+
+
 class ExecutorError(Exception):
     """Raised when an executor plugin cannot be resolved."""
 

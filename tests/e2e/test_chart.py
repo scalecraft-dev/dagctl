@@ -8,12 +8,14 @@ accounts, and the workers run the models.
 
 The scenario is one story told in order, so the tests depend on each other:
 
-1. install with one model set to sleep and one set to fail
-2. restart the scheduler while the sleeping model's Job is running
-3. everything that can run does, in dependency order, exactly once
-4. the failing model reports the database error and blocks what depends on it
-5. clearing the failure lets the rest finish, after which nothing is dispatched
-6. the janitor CronJob and the status command work in the cluster
+1. install before any plan exists: the scheduler waits, without crashing
+2. apply the first plan, with one model set to sleep and one set to fail
+3. restart the scheduler while the sleeping model's Job is running
+4. everything that can run does, in dependency order, exactly once
+5. the failing model reports the database error, blocks what depends on it,
+   and is backed off instead of being retried on every cycle
+6. clearing the failure lets the rest finish, after which nothing is dispatched
+7. the janitor CronJob and the status and logs commands work in the cluster
 
 Requires a disposable cluster and the project image loaded into it:
 
@@ -39,7 +41,6 @@ IMAGE = os.environ.get("DAGCTL_E2E_IMAGE", "dagctl-e2e-project:e2e")
 NAMESPACE = os.environ.get("DAGCTL_E2E_NAMESPACE", "dagctl-e2e")
 RELEASE = "demo"
 SCHEDULER = f"deploy/{RELEASE}-dagctl"
-STATE_DB = "/var/lib/dagctl/state.db"
 
 HERE = Path(__file__).parent
 CHART = HERE.parent.parent / "charts" / "dagctl"
@@ -277,8 +278,6 @@ def release():
     set_setting("slow_seconds", SLOW_SECONDS)
     set_setting("fail", 1)
 
-    _apply_initial_plan()
-
     helm(
         "install", RELEASE, str(CHART),
         "-f", str(HERE / "values.yaml"),
@@ -301,7 +300,30 @@ def _slow_job() -> dict | None:
     return next((j for j in worker_jobs() if j["model"] == "slow"), None)
 
 
-def test_scheduler_dispatches_real_work_as_the_worker_service_account(release):
+def test_scheduler_waits_calmly_while_the_environment_does_not_exist(release):
+    def waiting():
+        return next(
+            (
+                e for e in scheduler_events()
+                if e["event_type"] == "run.phase_changed"
+                and (e.get("data") or {}).get("phase") == "waiting_for_environment"
+            ),
+            None,
+        )
+
+    event = wait_for(waiting, timeout=240, what="the scheduler to report it is waiting")
+    assert "does not exist" in event["data"]["status"]
+
+    time.sleep(15)  # a couple more polls: still waiting, still not restarted
+    (pod,) = scheduler_pods()
+    assert pod["status"]["phase"] == "Running"
+    assert pod["status"]["containerStatuses"][0]["restartCount"] == 0
+    assert worker_jobs() == []
+
+
+def test_scheduler_dispatches_real_work_once_a_plan_is_applied(release):
+    _apply_initial_plan()
+
     slow = wait_for(
         lambda: (j := _slow_job()) and j["state"] == "active" and j,
         timeout=240,
@@ -416,6 +438,29 @@ def test_failing_model_reports_the_database_error_and_blocks_its_dependents(rele
     assert scalar("SELECT count(*) FROM e2e.after_flaky") == 0
 
 
+def test_failing_model_is_backed_off_not_retried_every_cycle(release):
+    def deferred():
+        return next(
+            (
+                e for e in scheduler_events()
+                if e["event_type"] == "task.deferred"
+                and _short(e.get("model_fqn") or "") == "flaky"
+            ),
+            None,
+        )
+
+    event = wait_for(deferred, timeout=120, what="the failing model to be backed off")
+    assert "next attempt after" in event["data"]["error_message"]
+
+    # values.yaml: poll every 10s, back off 20s then 40s. Over 45s, retrying on
+    # every poll would start about eight Jobs (two attempts per run); backing
+    # off allows at most two runs.
+    before = len([j for j in worker_jobs() if j["model"] == "flaky"])
+    time.sleep(45)
+    after = len([j for j in worker_jobs() if j["model"] == "flaky"])
+    assert after - before <= 4, f"{after - before} more Jobs for a model that keeps failing"
+
+
 def _assert_no_interval_ran_twice(jobs: list[dict]) -> None:
     by_interval: dict[tuple, list[dict]] = defaultdict(list)
     for job in jobs:
@@ -489,14 +534,15 @@ def test_janitor_cronjob_runs_to_completion(release):
     assert "Janitor finished." in logs
 
 
-def test_status_command_works_inside_the_scheduler_pod(release):
-    out = kubectl(
-        "exec", SCHEDULER, "--", "dagctl", "status", "--state-db", STATE_DB, "--output", "json"
-    )
+def test_status_and_logs_commands_work_inside_the_scheduler_pod_without_flags(release):
+    out = kubectl("exec", SCHEDULER, "--", "dagctl", "status", "--output", "json")
     status = json.loads(out[out.index("{"):])
 
     assert status["run_id"]
     assert status["summary"].get("succeeded", 0) >= 1
+
+    logs = kubectl("exec", SCHEDULER, "--", "dagctl", "logs", "--latest")
+    assert "DAGCTL_RESULT:" in logs, "worker pod logs were not retrieved"
 
 
 def test_kubernetes_never_had_to_restart_the_scheduler(release):

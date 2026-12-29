@@ -244,3 +244,62 @@ def test_running_everything_planned_leaves_nothing_planned(executor, unaligned_s
         assert result.status == "succeeded", result.error_message
 
     assert executor.check_intervals(project, "prod") == []
+
+
+# ---------------------------------------------------------------------------
+# Environment that does not exist, and task versions
+# ---------------------------------------------------------------------------
+
+
+def _unplanned_project(tmp_path) -> str:
+    project = tmp_path / "unplanned"
+    (project / "models").mkdir(parents=True)
+    (project / "config.yaml").write_text(
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        f"      database: {project / 'db.duckdb'}\n"
+        "default_gateway: local\nmodel_defaults:\n  dialect: duckdb\n"
+    )
+    (project / "models" / "m.sql").write_text(
+        "MODEL (name t.m, kind FULL, cron '@daily');\nSELECT 1 AS x\n"
+    )
+    return str(project)
+
+
+def test_project_with_no_plan_applied_reports_a_missing_environment(executor, tmp_path):
+    from dagctl.executor import EnvironmentNotFoundError
+
+    with pytest.raises(EnvironmentNotFoundError, match="'prod' does not exist"):
+        executor.check_intervals(_unplanned_project(tmp_path), "prod")
+
+
+def test_unknown_environment_name_reports_a_missing_environment(executor, simple_project):
+    from dagctl.executor import EnvironmentNotFoundError
+
+    with pytest.raises(EnvironmentNotFoundError, match="'staging' does not exist"):
+        executor.check_intervals(simple_project, "staging")
+
+
+def test_task_version_changes_when_the_model_definition_does(late_starting_upstream_project):
+    project = late_starting_upstream_project
+
+    def versions():
+        executor = SQLMeshExecutor()
+        try:
+            tasks = executor.check_intervals(project, "prod")
+        finally:
+            executor.close()
+        return {t.model_fqn.split(".")[-1].strip('"'): t.version for t in tasks}
+
+    before = versions()
+    assert before["up"] and before["down"]
+
+    (Path(project) / "models" / "up.sql").write_text(
+        "MODEL (name t.up, kind FULL, cron '@daily');\nSELECT 2 AS x\n"
+    )
+    with sys_path(Path(project)):
+        ctx = Context(paths=[project])
+        ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+        ctx.close()
+
+    after = versions()
+    assert after["up"] != before["up"], "a changed model must get a new version"

@@ -460,6 +460,30 @@ class K8sDispatcher:
                 "This is transient — dagctl will retry."
             )
 
+        # An init container that fails (a git-sync that cannot clone, say) means
+        # the worker never started, so there is no result and no worker log.
+        for ics in pod.status.init_container_statuses or []:
+            state = ics.state
+            terminated = state.terminated if state else None
+            if terminated and terminated.exit_code not in (0, None):
+                detail = terminated.reason or "Error"
+                if terminated.message:
+                    detail = f"{detail}: {terminated.message}"
+                return (
+                    f"Task did not start: init container '{ics.name}' failed "
+                    f"(exit code {terminated.exit_code}, {detail}). "
+                    f"See `kubectl logs {pod.metadata.name} -c {ics.name}`."
+                )
+            waiting = state.waiting if state else None
+            if waiting and waiting.reason in (
+                "ImagePullBackOff", "ErrImagePull", "CrashLoopBackOff",
+                "CreateContainerConfigError", "CreateContainerError",
+            ):
+                return (
+                    f"Task did not start: init container '{ics.name}' is stuck "
+                    f"({waiting.reason}). See `kubectl describe pod {pod.metadata.name}`."
+                )
+
         if pod.status.container_statuses:
             for cs in pod.status.container_statuses:
                 terminated = cs.state.terminated if cs.state else None

@@ -1,0 +1,484 @@
+"""Daemon behaviour that keeps a long-running scheduler well-behaved:
+backing off failing work, pruning old history, and waiting for an environment
+that does not exist yet."""
+
+import sqlite3
+from unittest import mock
+
+import pytest
+from click.testing import CliRunner
+
+from dagctl._state.sqlite import SQLiteBackend
+from dagctl.cli import cli
+from dagctl.config import ConfigError, ExecutorConfig, validate_dispatch
+from dagctl.executor import EnvironmentNotFoundError
+from dagctl.models import IntervalTask, TaskResult, TaskState, make_task_id
+from dagctl.runner import Runner
+from dagctl.scheduler import DependencyScheduler
+
+HOUR = 3_600_000
+
+
+def _task(model, start=0, deps=(), version="v1"):
+    return IntervalTask(
+        task_id=make_task_id(model, start, start + HOUR),
+        run_id="",
+        model_fqn=model,
+        interval_start_ms=start,
+        interval_end_ms=start + HOUR,
+        state=TaskState.PENDING,
+        dependencies=frozenset(deps),
+        version=version,
+    )
+
+
+class Project:
+    """An executor over a fixed set of models, some of which fail."""
+
+    def __init__(self, tasks, failing=()):
+        self.tasks = list(tasks)
+        self.failing = set(failing)
+        self.done: set[tuple] = set()
+        self.executed: list[str] = []
+        self.missing_environment = False
+
+    def check_intervals(self, project_path, environment):
+        if self.missing_environment:
+            raise EnvironmentNotFoundError("Environment 'prod' does not exist in SQLMesh state.")
+        return [
+            t for t in self.tasks if (t.model_fqn, t.interval_start_ms) not in self.done
+        ]
+
+    def execute(self, task, project_path, environment):
+        self.executed.append(task.model_fqn)
+        if task.model_fqn in self.failing:
+            return TaskResult(task_id=task.task_id, status="failed", error_message="boom")
+        self.done.add((task.model_fqn, task.interval_start_ms))
+        return TaskResult(task_id=task.task_id, status="succeeded")
+
+
+class Events:
+    def __init__(self):
+        self.events = []
+
+    def on_event(self, event):
+        self.events.append(event)
+
+    def of(self, event_type):
+        return [e for e in self.events if e.event_type == event_type]
+
+
+@pytest.fixture
+def backend(tmp_path):
+    db = SQLiteBackend(tmp_path / "state.db")
+    yield db
+    db.close()
+
+
+def _runner(backend, project, *, daemon=True, events=None, **config):
+    settings = dict(project_path=".", environment="prod", max_retries=0)
+    settings.update(config)
+    runner = Runner(
+        executor=project,
+        scheduler=DependencyScheduler(backend),
+        event_handler=events or Events(),
+        config=ExecutorConfig(**settings),
+    )
+    runner._daemon = daemon
+    return runner
+
+
+def _age_failures(backend, seconds):
+    """Pretend every recorded failure happened `seconds` ago."""
+    with backend._lock:
+        backend._conn.execute(
+            "UPDATE interval_tasks SET completed_at = datetime('now', ?) WHERE state = 'failed'",
+            (f"-{seconds} seconds",),
+        )
+        backend._conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Failure backoff
+# ---------------------------------------------------------------------------
+
+
+class TestFailureBackoff:
+    def _project(self):
+        broken = _task("broken")
+        return Project(
+            [broken, _task("reads_broken", deps=[broken.task_id]), _task("unrelated")],
+            failing={"broken"},
+        )
+
+    def test_failed_work_and_its_dependents_are_left_alone_on_the_next_cycle(self, backend):
+        project, events = self._project(), Events()
+        runner = _runner(backend, project, events=events)
+
+        first = runner.run_once()
+        assert first.status == "failed"
+        assert project.executed.count("broken") == 1
+
+        second = runner.run_once()
+
+        assert second.status == "idle"
+        assert project.executed.count("broken") == 1, "broken model was run again straight away"
+        assert "reads_broken" not in project.executed
+        (deferred,) = events.of("task.deferred")
+        assert deferred.model_fqn == "broken"
+        assert "next attempt after" in deferred.data.error_message
+
+    def test_other_work_still_runs_while_something_is_backing_off(self, backend):
+        project = self._project()
+        runner = _runner(backend, project)
+        runner.run_once()
+        project.tasks.append(_task("new_work", start=HOUR))
+
+        result = runner.run_once()
+
+        assert result.status == "completed"
+        assert project.executed.count("new_work") == 1
+        assert project.executed.count("broken") == 1
+
+    def test_work_is_tried_again_once_the_wait_has_passed(self, backend):
+        project = self._project()
+        runner = _runner(backend, project, failure_backoff_seconds=300)
+        runner.run_once()
+
+        _age_failures(backend, 299)
+        runner.run_once()
+        assert project.executed.count("broken") == 1
+
+        _age_failures(backend, 301)
+        runner.run_once()
+        assert project.executed.count("broken") == 2
+
+    def test_wait_doubles_with_each_failed_run_up_to_the_maximum(self, backend):
+        project = self._project()
+        runner = _runner(
+            backend, project, failure_backoff_seconds=100, failure_backoff_max_seconds=350
+        )
+
+        def attempts_after(age_seconds):
+            _age_failures(backend, age_seconds)
+            runner.run_once()
+            return project.executed.count("broken")
+
+        runner.run_once()                    # 1 failed run  -> wait 100
+        assert attempts_after(101) == 2      # 2 failed runs -> wait 200
+        assert attempts_after(199) == 2
+        assert attempts_after(201) == 3      # 3 failed runs -> wait 400, capped at 350
+        assert attempts_after(349) == 3
+        assert attempts_after(351) == 4
+
+    def test_fixed_model_is_not_held_back_by_the_old_versions_failures(self, backend):
+        project = self._project()
+        runner = _runner(backend, project)
+        runner.run_once()
+
+        project.failing.clear()
+        project.tasks = [
+            _task("broken", version="v2"),
+            _task("reads_broken", deps=[_task("broken").task_id]),
+            _task("unrelated"),
+        ]
+        result = runner.run_once()
+
+        assert result.status == "completed"
+        assert project.executed.count("broken") == 2
+        assert "reads_broken" in project.executed
+
+    def test_one_off_run_retries_straight_away(self, backend):
+        project = self._project()
+        runner = _runner(backend, project, daemon=False)
+
+        runner.run_once()
+        runner.run_once()
+
+        assert project.executed.count("broken") == 2
+
+    def test_zero_disables_the_wait(self, backend):
+        project = self._project()
+        runner = _runner(backend, project, failure_backoff_seconds=0)
+
+        runner.run_once()
+        runner.run_once()
+
+        assert project.executed.count("broken") == 2
+
+    def test_success_ends_the_backoff(self, backend):
+        project = self._project()
+        runner = _runner(backend, project)
+        runner.run_once()
+        _age_failures(backend, 301)
+        project.failing.clear()
+
+        result = runner.run_once()
+
+        assert result.status == "completed"
+        assert runner.run_once().status == "idle"
+
+    @pytest.mark.parametrize(
+        "setting,value",
+        [
+            ("failure_backoff_seconds", -1),
+            ("failure_backoff_seconds", "300"),
+            ("failure_backoff_max_seconds", True),
+            ("history_retention_days", 0),
+        ],
+    )
+    def test_settings_are_validated(self, setting, value):
+        config = ExecutorConfig(project_path=".", environment="prod", **{setting: value})
+
+        with pytest.raises(ConfigError, match=setting):
+            validate_dispatch(config)
+
+
+# ---------------------------------------------------------------------------
+# History pruning and schema migration
+# ---------------------------------------------------------------------------
+
+
+class TestHistory:
+    def _store(self, backend, run_id, tasks):
+        backend.store_run(
+            run_id,
+            [
+                IntervalTask(
+                    task_id=make_task_id(
+                        t.model_fqn, t.interval_start_ms, t.interval_end_ms, run_id
+                    ),
+                    run_id=run_id,
+                    model_fqn=t.model_fqn,
+                    interval_start_ms=t.interval_start_ms,
+                    interval_end_ms=t.interval_end_ms,
+                    state=TaskState.PENDING,
+                    dependencies=frozenset(),
+                    version=t.version,
+                )
+                for t in tasks
+            ],
+        )
+
+    def _age(self, backend, run_id, days):
+        with backend._lock:
+            backend._conn.execute(
+                "UPDATE interval_tasks SET created_at = datetime('now', ?) WHERE run_id = ?",
+                (f"-{days} days", run_id),
+            )
+            backend._conn.commit()
+
+    def test_prune_removes_old_tasks_and_keeps_recent_and_running_ones(self, backend):
+        self._store(backend, "old", [_task("a"), _task("b")])
+        self._store(backend, "old-running", [_task("c")])
+        self._store(backend, "recent", [_task("d")])
+        running = [t.task_id for t in backend.get_task_states("old-running")]
+        backend.claim_tasks("old-running", running)
+        self._age(backend, "old", 31)
+        self._age(backend, "old-running", 31)
+
+        deleted = backend.prune(30 * 86400)
+
+        assert deleted == 2
+        assert backend.get_task_states("old") == []
+        assert len(backend.get_task_states("old-running")) == 1
+        assert len(backend.get_task_states("recent")) == 1
+
+    def test_prune_removes_dependencies_of_deleted_tasks(self, backend):
+        upstream = _task("up")
+        backend.store_run(
+            "old",
+            [
+                IntervalTask(**{**upstream.__dict__, "run_id": "old"}),
+                IntervalTask(
+                    **{**_task("down", deps=[upstream.task_id]).__dict__, "run_id": "old"}
+                ),
+            ],
+        )
+        self._age(backend, "old", 31)
+
+        backend.prune(30 * 86400)
+
+        with backend._lock:
+            remaining = backend._conn.execute(
+                "SELECT COUNT(*) FROM task_dependencies"
+            ).fetchone()[0]
+        assert remaining == 0
+
+    def test_runner_prunes_at_most_once_an_hour_and_never_fails_on_it(self, backend):
+        runner = _runner(backend, Project([]))
+        with mock.patch.object(
+            runner._scheduler, "prune_history", side_effect=RuntimeError("disk")
+        ) as prune:
+            assert runner.run_once().status == "idle"
+            assert runner.run_once().status == "idle"
+
+        assert prune.call_count == 1
+        prune.assert_called_with(30 * 86400)
+
+    def test_database_from_an_earlier_version_is_upgraded_in_place(self, tmp_path):
+        path = tmp_path / "old.db"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            """
+            CREATE TABLE interval_tasks (
+                task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, model_fqn TEXT NOT NULL,
+                interval_start_ms INTEGER NOT NULL, interval_end_ms INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3, job_name TEXT, started_at TEXT,
+                completed_at TEXT, error_message TEXT, heartbeat_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO interval_tasks (task_id, run_id, model_fqn, interval_start_ms, "
+            "interval_end_ms) VALUES ('t1', 'r1', 'm', 0, 1)"
+        )
+        conn.commit()
+        conn.close()
+
+        backend = SQLiteBackend(path)
+        try:
+            (task,) = backend.get_task_states("r1")
+            assert task.version == ""
+            assert backend.prune(86400) == 0, "an upgraded row must not look ancient"
+            backend.store_run("r2", [IntervalTask(**{**_task("n").__dict__, "run_id": "r2"})])
+            assert backend.get_task_states("r2")[0].version == "v1"
+        finally:
+            backend.close()
+
+        SQLiteBackend(path).close()  # opening again is a no-op
+
+
+# ---------------------------------------------------------------------------
+# Environment that does not exist yet
+# ---------------------------------------------------------------------------
+
+
+class TestMissingEnvironment:
+    def test_daemon_waits_and_says_why(self, backend):
+        project, events = Project([_task("a")]), Events()
+        project.missing_environment = True
+        runner = _runner(backend, project, events=events)
+
+        result = runner.run_once()
+
+        assert result.status == "waiting"
+        (waiting,) = [
+            e for e in events.of("run.phase_changed")
+            if e.data.phase == "waiting_for_environment"
+        ]
+        assert "does not exist" in waiting.data.status
+
+        project.missing_environment = False
+        assert runner.run_once().status == "completed"
+
+    def test_daemon_waits_in_k8s_mode_too(self, backend):
+        project = Project([_task("a")])
+        project.missing_environment = True
+        runner = _runner(backend, project, dispatch_mode="k8s")
+        runner.enable()
+
+        assert runner.run_once_k8s().status == "waiting"
+
+    def test_one_off_run_raises(self, backend):
+        project = Project([_task("a")])
+        project.missing_environment = True
+        runner = _runner(backend, project, daemon=False)
+
+        with pytest.raises(EnvironmentNotFoundError):
+            runner.run_once()
+
+    @pytest.mark.parametrize("flag", ["--once", "--dry-run"])
+    def test_cli_reports_it_as_an_error_with_what_to_do(self, tmp_path, flag):
+        class NoEnvironment:
+            def check_intervals(self, project_path, environment):
+                raise EnvironmentNotFoundError(
+                    "Environment 'prod' does not exist in SQLMesh state."
+                )
+
+        with mock.patch("dagctl.executor.resolve_executor", return_value=NoEnvironment):
+            result = CliRunner().invoke(
+                cli, ["run", "--environment", "prod", "--project-path", str(tmp_path), flag]
+            )
+
+        assert result.exit_code == 1
+        assert "does not exist" in result.output
+        assert "Apply a plan" in result.output
+        assert "Traceback" not in result.output
+
+
+# ---------------------------------------------------------------------------
+# Commands find the project and state from the environment
+# ---------------------------------------------------------------------------
+
+
+class TestCommandEnvironmentVariables:
+    def _state_with_one_run(self, path):
+        backend = SQLiteBackend(path)
+        backend.store_run("run-1", [IntervalTask(**{**_task("m").__dict__, "run_id": "run-1"})])
+        backend.close()
+
+    def test_status_reads_the_state_path_from_the_environment(self, tmp_path):
+        db = tmp_path / "elsewhere" / "state.db"
+        db.parent.mkdir()
+        self._state_with_one_run(db)
+
+        result = CliRunner().invoke(
+            cli, ["status", "--output", "json"], env={"DAGCTL_STATE_DB": str(db)}
+        )
+
+        assert result.exit_code == 0, result.output
+        assert '"run_id": "run-1"' in result.output
+
+    def test_logs_reads_the_state_and_project_paths_from_the_environment(self, tmp_path):
+        db = tmp_path / "state.db"
+        self._state_with_one_run(db)
+
+        result = CliRunner().invoke(
+            cli, ["logs", "--latest"],
+            env={"DAGCTL_STATE_DB": str(db), "DAGCTL_PROJECT_PATH": str(tmp_path)},
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "--- m [" in result.output
+
+    def test_run_reads_them_too(self, tmp_path):
+        seen = {}
+
+        def capture(config, executor_cls, dispatcher, *, once):
+            seen["db"], seen["project"] = str(config.db_path), config.project_path
+
+        with (
+            mock.patch("dagctl.executor.resolve_executor", return_value=object),
+            mock.patch("dagctl.runtime.run_pipeline", side_effect=capture),
+        ):
+            result = CliRunner().invoke(
+                cli, ["run", "--environment", "prod", "--once"],
+                env={
+                    "DAGCTL_STATE_DB": str(tmp_path / "s.db"),
+                    "DAGCTL_PROJECT_PATH": str(tmp_path),
+                },
+            )
+
+        assert result.exit_code == 0, result.output
+        assert seen == {"db": str(tmp_path / "s.db"), "project": str(tmp_path)}
+
+
+def test_failed_task_without_pod_logs_still_shows_why_it_failed(capsys):
+    """A Job the cluster refused never had a pod; the stored reason is all there is."""
+    from dagctl._render import render_task_logs
+
+    task = IntervalTask(
+        **{
+            **_task("m").__dict__,
+            "state": TaskState.FAILED,
+            "job_name": "dagctl-never-created",
+            "error_message": "Kubernetes rejected Job 'dagctl-never-created' (HTTP 422): bad",
+        }
+    )
+    with mock.patch("dagctl._k8s.logs.fetch_logs_for_job", return_value=""):
+        render_task_logs(task, "ns")
+
+    out = capsys.readouterr().out
+    assert "HTTP 422" in out

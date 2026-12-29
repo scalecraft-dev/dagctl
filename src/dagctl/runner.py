@@ -4,13 +4,14 @@ import logging
 import signal
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from .config import ExecutorConfig
-from .dispatcher import DispatchRejectedError, Dispatcher, InProcessDispatcher, batch_tasks
+from .dispatcher import Dispatcher, DispatchRejectedError, InProcessDispatcher, batch_tasks
 from .events import Event, EventData, EventHandler, RunEventData, StaleEventData, TaskEventData
-from .executor import Executor
+from .executor import EnvironmentNotFoundError, Executor
 from .models import IntervalTask, RunResult, TaskResult, TaskState, make_task_id
 from .scheduler import DependencyScheduler
 
@@ -39,6 +40,7 @@ def _rebuild_tasks_with_run_id(
             state=TaskState.PENDING,
             dependencies=frozenset(old_to_new.get(dep, dep) for dep in t.dependencies),
             max_retries=max_retries,
+            version=t.version,
         )
         for t in tasks
     ]
@@ -67,6 +69,11 @@ class Runner:
         # Set by the signal handler; acted on by the main loop, which is the
         # only place that may take _in_flight_lock or call the dispatcher.
         self._cancel_in_flight_on_stop = False
+        # True while run() drives the loop. A one-off cycle retries failed
+        # work straight away and reports a missing environment as an error;
+        # the daemon backs off and waits.
+        self._daemon = False
+        self._last_pruned_at: float | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -91,15 +98,9 @@ class Runner:
             data=RunEventData(phase="checking"),
         )
 
-        tasks = self._executor.check_intervals(
-            self._config.project_path, self._config.environment
-        )
-
-        if not tasks:
-            duration_ms = int((time.monotonic() - start_time) * 1000)
-            return RunResult(
-                run_id="", status="idle", summary={}, duration_ms=duration_ms
-            )
+        tasks = self._plan(start_time)
+        if isinstance(tasks, RunResult):
+            return tasks
 
         # 3. Assign run_id and reconstruct tasks with it
         run_id = uuid4().hex
@@ -130,6 +131,7 @@ class Runner:
 
             for task in runnable:
                 self._current_task_id = task.task_id
+                self._touch_liveness()
 
                 # Emit task.started
                 self._emit(
@@ -219,24 +221,7 @@ class Runner:
             # Deadlock is: nothing running AND something pending AND nothing runnable
             # (the empty runnable list is the signal that nothing can progress).
             if not runnable and self._scheduler.is_deadlocked(run_id):
-                duration_ms = int((time.monotonic() - start_time) * 1000)
-                summary = self._scheduler.get_run_summary(run_id)
-                summary_dict = {k.value: v for k, v in summary.items()}
-                self._emit(
-                    event_type="run.completed",
-                    run_id=run_id,
-                    data=RunEventData(
-                        status="deadlocked",
-                        summary=summary_dict,
-                        duration_ms=duration_ms,
-                    ),
-                )
-                return RunResult(
-                    run_id=run_id,
-                    status="deadlocked",
-                    summary=summary_dict,
-                    duration_ms=duration_ms,
-                )
+                return self._finish_blocked_run(run_id, start_time)
 
         # 7. Run complete
         duration_ms = int((time.monotonic() - start_time) * 1000)
@@ -298,14 +283,12 @@ class Runner:
             data=RunEventData(phase="checking"),
         )
 
-        self._touch_liveness()
-        tasks = self._executor.check_intervals(
-            self._config.project_path, self._config.environment
-        )
-        self._touch_liveness()
+        tasks = self._plan(start_time)
+        if isinstance(tasks, RunResult):
+            return tasks
 
         # Asked to stop while checking: do not record a run that will not execute.
-        if not tasks or not self._running.is_set():
+        if not self._running.is_set():
             duration_ms = int((time.monotonic() - start_time) * 1000)
             return RunResult(
                 run_id="", status="idle", summary={}, duration_ms=duration_ms
@@ -356,24 +339,7 @@ class Runner:
                 if nothing_in_flight:
                     peek = self._scheduler.find_runnable_tasks(run_id, limit=1)
                     if not peek and self._scheduler.is_deadlocked(run_id):
-                        duration_ms = int((time.monotonic() - start_time) * 1000)
-                        summary = self._scheduler.get_run_summary(run_id)
-                        summary_dict = {k.value: v for k, v in summary.items()}
-                        self._emit(
-                            event_type="run.completed",
-                            run_id=run_id,
-                            data=RunEventData(
-                                status="deadlocked",
-                                summary=summary_dict,
-                                duration_ms=duration_ms,
-                            ),
-                        )
-                        return RunResult(
-                            run_id=run_id,
-                            status="deadlocked",
-                            summary=summary_dict,
-                            duration_ms=duration_ms,
-                        )
+                        return self._finish_blocked_run(run_id, start_time)
 
                 with self._in_flight_lock:
                     available_slots = self._config.max_concurrent_jobs - len(self._in_flight)
@@ -486,6 +452,7 @@ class Runner:
 
     def run(self) -> None:
         self._running.set()
+        self._daemon = True
 
         elector = None
         if self._config.leader_election_enabled:
@@ -692,6 +659,160 @@ class Runner:
                 "Reconciliation: %d running Jobs resumed, %d completed Jobs processed",
                 running_count, completed_processed,
             )
+
+    def _plan(self, start_time: float) -> "list[IntervalTask] | RunResult":
+        """Ask the executor what is due and decide what this cycle will run.
+
+        Returns the tasks to run, or the RunResult for a cycle that runs
+        nothing (nothing due, everything due is backing off, or the
+        environment does not exist yet).
+        """
+        def nothing(status: str) -> RunResult:
+            return RunResult(
+                run_id="", status=status, summary={},
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+            )
+
+        self._prune_history()
+        self._touch_liveness()
+        try:
+            tasks = self._executor.check_intervals(
+                self._config.project_path, self._config.environment
+            )
+        except EnvironmentNotFoundError as exc:
+            if not self._daemon:
+                raise
+            logger.warning("%s Waiting for a plan to be applied.", exc)
+            self._emit(
+                event_type="run.phase_changed",
+                data=RunEventData(phase="waiting_for_environment", status=str(exc)),
+            )
+            return nothing("waiting")
+        finally:
+            self._touch_liveness()
+
+        if not tasks:
+            return nothing("idle")
+
+        tasks = self._defer_failing(tasks)
+        if not tasks:
+            return nothing("idle")
+        return tasks
+
+    def _defer_failing(self, tasks: list[IntervalTask]) -> list[IntervalTask]:
+        """Leave out work that failed recently, and everything that depends on it.
+
+        Without this the daemon plans a broken model again on every cycle:
+        a few Jobs and warehouse queries per poll interval, indefinitely.
+        The wait doubles with each consecutive failed run, up to a maximum.
+        A changed model (new version) and a one-off run are not held back.
+        """
+        base = self._config.failure_backoff_seconds
+        if not self._daemon or base <= 0:
+            return tasks
+        cap = max(self._config.failure_backoff_max_seconds, base)
+
+        streaks = self._scheduler.get_failure_streaks(window_seconds=cap * 8)
+        if not streaks:
+            return tasks
+
+        now = time.time()
+        held: set[str] = set()
+        for task in tasks:
+            streak = streaks.get(
+                (task.model_fqn, task.version, task.interval_start_ms, task.interval_end_ms)
+            )
+            if streak is None:
+                continue
+            failures, last_failed_at = streak
+            wait = min(base * 2 ** min(failures - 1, 20), cap)
+            retry_at = last_failed_at + wait
+            if now >= retry_at:
+                continue
+            held.add(task.task_id)
+            next_attempt = datetime.fromtimestamp(retry_at, tz=timezone.utc)
+            self._emit(
+                event_type="task.deferred",
+                task_id=task.task_id,
+                model_fqn=task.model_fqn,
+                data=TaskEventData(
+                    model_fqn=task.model_fqn,
+                    interval_start_ms=task.interval_start_ms,
+                    interval_end_ms=task.interval_end_ms,
+                    attempt_number=failures,
+                    will_retry=True,
+                    error_message=(
+                        f"Failed in {failures} run(s); next attempt after "
+                        f"{next_attempt:%Y-%m-%d %H:%M:%S} UTC."
+                    ),
+                ),
+            )
+        if not held:
+            return tasks
+
+        # Whatever reads from held-back work waits with it.
+        dependents: dict[str, list[str]] = defaultdict(list)
+        for task in tasks:
+            for dep in task.dependencies:
+                dependents[dep].append(task.task_id)
+        blocked = set(held)
+        pending = list(held)
+        while pending:
+            for child in dependents.get(pending.pop(), ()):
+                if child not in blocked:
+                    blocked.add(child)
+                    pending.append(child)
+
+        logger.info(
+            "Backing off %d failing task(s); %d dependent task(s) wait with them",
+            len(held), len(blocked) - len(held),
+        )
+        return [task for task in tasks if task.task_id not in blocked]
+
+    def _prune_history(self) -> None:
+        """Delete old task history, at most once an hour."""
+        now = time.monotonic()
+        if self._last_pruned_at is not None and now - self._last_pruned_at < 3600:
+            return
+        self._last_pruned_at = now
+        try:
+            deleted = self._scheduler.prune_history(
+                self._config.history_retention_days * 86400
+            )
+        except Exception:
+            # Housekeeping must never stop scheduling.
+            logger.warning("Could not prune task history", exc_info=True)
+            return
+        if deleted:
+            logger.info("Pruned %d task(s) older than %d days",
+                        deleted, self._config.history_retention_days)
+
+    def _finish_blocked_run(self, run_id: str, start_time: float) -> RunResult:
+        """End a run in which nothing more can start.
+
+        That is nearly always because a task failed and the rest depend on
+        it: report it as failed. "deadlocked" is kept for the case with no
+        failure, which would mean a broken dependency graph.
+        """
+        duration_ms = int((time.monotonic() - start_time) * 1000)
+        summary = self._scheduler.get_run_summary(run_id)
+        summary_dict = {k.value: v for k, v in summary.items()}
+        status = "failed" if self._scheduler.has_failures(run_id) else "deadlocked"
+        self._emit(
+            event_type="run.completed",
+            run_id=run_id,
+            data=RunEventData(
+                status=status,
+                summary=summary_dict,
+                duration_ms=duration_ms,
+            ),
+        )
+        return RunResult(
+            run_id=run_id,
+            status=status,
+            summary=summary_dict,
+            duration_ms=duration_ms,
+        )
 
     def _drain_reconciled_jobs(self) -> bool:
         """Wait for Jobs that outlived the previous scheduler to finish.

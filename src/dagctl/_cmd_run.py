@@ -12,6 +12,7 @@ from ._click_ext import RequiredEnvironment
 @click.option(
     "--project-path",
     default=".",
+    envvar="DAGCTL_PROJECT_PATH",
     type=click.Path(exists=True),
     help="Path to the SQLMesh project directory.",
 )
@@ -37,6 +38,7 @@ from ._click_ext import RequiredEnvironment
 @click.option(
     "--state-db",
     default=None,
+    envvar="DAGCTL_STATE_DB",
     type=click.Path(),
     help="Path to SQLite state database. Default: {project-path}/.dagctl/state.db",
 )
@@ -100,7 +102,7 @@ def run(
     from ._event_handlers import ConsoleEventHandler, JSONEventHandler
     from ._render import render_dry_run
     from .config import ConfigError, build_config
-    from .executor import ExecutorError, resolve_executor
+    from .executor import EnvironmentNotFoundError, ExecutorError, resolve_executor
     from .runtime import build_dispatcher, run_pipeline
 
     db_path = Path(state_db) if state_db else Path(project_path) / ".dagctl" / "state.db"
@@ -133,8 +135,15 @@ def run(
     except (ExecutorError, ConfigError) as e:
         raise click.UsageError(str(e))
 
+    no_environment_hint = (
+        "\n\nApply a plan to create it, then run this again."
+    )
+
     if dry_run:
-        render_dry_run(executor_cls().check_intervals(project_path, environment))
+        try:
+            render_dry_run(executor_cls().check_intervals(project_path, environment))
+        except EnvironmentNotFoundError as e:
+            raise click.ClickException(str(e) + no_environment_hint)
         return
 
     try:
@@ -144,6 +153,10 @@ def run(
     if dispatcher is not None:
         click.echo(f"Dispatching to K8s namespace '{config.k8s_namespace}'")
 
-    result = run_pipeline(config, executor_cls, dispatcher, once=once)
+    try:
+        result = run_pipeline(config, executor_cls, dispatcher, once=once)
+    except EnvironmentNotFoundError as e:
+        # Only a one-off run gets here; the daemon waits for the environment.
+        raise click.ClickException(str(e) + no_environment_hint)
     if once and result is not None and result.status == "idle":
         click.echo("No missing intervals found.")
