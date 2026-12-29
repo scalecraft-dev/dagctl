@@ -17,7 +17,7 @@ from kubernetes import client as k8s_client
 from dagctl._cmd_janitor import janitor
 from dagctl._cmd_run import run
 from dagctl._config_file import apply_config_to_kwargs
-from dagctl.config import ExecutorConfig, validate_dispatch
+from dagctl.config import ConfigError, ExecutorConfig, validate_dispatch
 from dagctl.models import IntervalTask, TaskState
 
 CHART = Path(__file__).parent.parent / "charts" / "dagctl"
@@ -352,3 +352,26 @@ def test_scheduler_role_covers_exactly_the_api_calls_the_dispatcher_makes():
     granted = {(r, v) for rule in role["rules"] for r in rule["resources"] for v in rule["verbs"]}
     for method in called:
         assert needed[method] in granted, method
+
+
+def test_each_release_gets_its_own_scheduler_identity():
+    assert _executor_config(_render()).scheduler_id == "demo-dagctl"
+
+
+def test_reserved_cache_volume_name_is_refused(tmp_path):
+    values_file = tmp_path / "values.yaml"
+    values_file.write_text(yaml.safe_dump({"volumes": [{"name": "project-cache", "emptyDir": {}}]}))
+    cmd = ["helm", "template", "demo", str(CHART), "-f", str(values_file)]
+    for key, value in REQUIRED.items():
+        cmd += ["--set-string", f"{key}={value}"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert "project-cache is used by the chart" in result.stderr
+
+
+def test_unparseable_liveness_timeout_is_rejected_by_dagctl_not_silently_zero(tmp_path):
+    docs = _render(values={"scheduler": {"livenessTimeoutSeconds": "15m"}}, tmp_path=tmp_path)
+
+    with pytest.raises(ConfigError, match="liveness_timeout_seconds"):
+        _executor_config(docs)

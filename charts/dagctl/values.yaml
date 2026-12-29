@@ -41,6 +41,9 @@ envFrom: []
 # the same project code. `scheduler.nodeSelector`, `scheduler.tolerations` and
 # `scheduler.affinity` override placement for the scheduler alone, e.g. to keep
 # it off a spot pool that the workers use.
+# A volume mounted at project.path must be writable: the chart mounts
+# dagctl.yaml and the cache directory inside it. The volume name
+# `project-cache` is reserved.
 volumes: []
 volumeMounts: []
 initContainers: []
@@ -65,6 +68,8 @@ scheduler:
   # project and checking intervals is one uninterrupted step: keep this well
   # above how long that takes for your project.
   livenessTimeoutSeconds: 900
+  # Empty means "use the shared value above"; the scheduler cannot opt out of
+  # a shared setting, only replace it.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -86,6 +91,8 @@ scheduler:
 
 # The scheduler's own bookkeeping (SQLite). It is a single-writer file, so the
 # chart always runs exactly one scheduler pod and replaces it on upgrade.
+# Without persistence a restarted scheduler still waits for Jobs that are
+# running, but it cannot record how they ended and its run history is lost.
 persistence:
   enabled: true
   size: 1Gi

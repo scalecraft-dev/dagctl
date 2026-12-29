@@ -38,7 +38,7 @@ app.kubernetes.io/component: scheduler
 {{- $repo := required "image.repository is required" .Values.image.repository -}}
 {{- $tag := required "image.tag is required" .Values.image.tag -}}
 {{- if not (kindIs "string" $tag) -}}
-{{- fail "image.tag must be a string: quote it in your values file" -}}
+{{- fail "image.tag must be a string: quote it in your values file, or pass it with --set-string" -}}
 {{- end -}}
 {{- printf "%s:%s" $repo $tag }}
 {{- end }}
@@ -55,6 +55,11 @@ app.kubernetes.io/component: scheduler
 {{- define "dagctl.sharedVolumes" -}}
 {{- $volumes := .Values.volumes | default list -}}
 {{- if .Values.project.cacheVolume.enabled -}}
+{{- range $volumes -}}
+{{- if eq (toString .name) "project-cache" -}}
+{{- fail "volumes: the name project-cache is used by the chart's cache volume; rename yours or set project.cacheVolume.enabled=false" -}}
+{{- end -}}
+{{- end -}}
 {{- $volumes = append $volumes (dict "name" "project-cache" "emptyDir" dict) -}}
 {{- end -}}
 {{- toJson $volumes -}}

@@ -72,7 +72,8 @@ The scheduler keeps its bookkeeping in a SQLite file on a persistent volume
 (`persistence.*`). The chart always runs a single scheduler and replaces it
 (rather than rolling) on upgrade, because the file has one writer. Worker
 Jobs that are running during an upgrade keep running; the new scheduler waits
-for them to finish before it plans new work.
+for them to finish before it plans new work. With `persistence.enabled=false`
+it still waits, but cannot record how those Jobs ended.
 
 This is separate from the engine's own state (for SQLMesh, the state
 connection in your project config), which you provide.
