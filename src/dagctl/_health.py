@@ -28,6 +28,10 @@ class HealthState:
     poll_interval_seconds: int = 60
     startup_time: float = field(default_factory=time.monotonic)
     startup_grace_seconds: float = 150  # 5 × default lease_duration
+    # Longest silence tolerated once the daemon has reported in. Loading a
+    # project and checking its intervals happens in one uninterruptible call,
+    # so this must cover the slowest such call, not just a poll interval.
+    liveness_timeout_seconds: float = 0
 
     def set_leader(self, value: bool) -> None:
         with self._lock:
@@ -38,12 +42,19 @@ class HealthState:
             self.last_heartbeat_at = time.monotonic()
             self.first_cycle_completed = True
 
+    def touch(self) -> None:
+        """Record that the main loop is making progress (not a finished cycle)."""
+        with self._lock:
+            self.last_heartbeat_at = time.monotonic()
+
     def is_live(self) -> bool:
         with self._lock:
             now = time.monotonic()
             if self.last_heartbeat_at is None:
-                return (now - self.startup_time) < self.startup_grace_seconds
-            return (now - self.last_heartbeat_at) < (2 * self.poll_interval_seconds)
+                grace = max(self.startup_grace_seconds, self.liveness_timeout_seconds)
+                return (now - self.startup_time) < grace
+            window = max(2 * self.poll_interval_seconds, self.liveness_timeout_seconds)
+            return (now - self.last_heartbeat_at) < window
 
     def is_ready(self) -> bool:
         with self._lock:

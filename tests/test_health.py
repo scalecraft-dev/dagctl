@@ -173,3 +173,43 @@ class TestHealthServerHTTP:
             assert _get(f"http://127.0.0.1:{port}/not-a-real-path") == 404
         finally:
             srv.stop()
+
+
+class TestLivenessTimeout:
+    """Liveness must tolerate one long, silent project load without a restart."""
+
+    def test_startup_grace_is_at_least_the_liveness_timeout(self):
+        state = HealthState(startup_grace_seconds=150, liveness_timeout_seconds=900)
+        state.startup_time = time.monotonic() - 600
+
+        assert state.is_live()
+
+        state.startup_time = time.monotonic() - 901
+        assert not state.is_live()
+
+    def test_silence_after_progress_is_tolerated_up_to_the_timeout(self):
+        state = HealthState(poll_interval_seconds=10, liveness_timeout_seconds=900)
+        state.touch()
+        state.last_heartbeat_at = time.monotonic() - 600
+
+        assert state.is_live()
+
+        state.last_heartbeat_at = time.monotonic() - 901
+        assert not state.is_live()
+
+    def test_touch_keeps_the_daemon_live_without_claiming_a_finished_cycle(self):
+        state = HealthState(startup_grace_seconds=0)
+        state.set_leader(True)
+        assert not state.is_live()
+
+        state.touch()
+
+        assert state.is_live()
+        assert not state.is_ready()
+
+    def test_default_window_is_unchanged_without_a_timeout(self):
+        state = HealthState(poll_interval_seconds=60)
+        state.update_heartbeat()
+        state.last_heartbeat_at = time.monotonic() - 125
+
+        assert not state.is_live()
