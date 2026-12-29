@@ -19,6 +19,8 @@ env:
 scheduler:
   pollIntervalSeconds: 10
   maxRetries: 1
+  failureBackoffSeconds: 20
+  failureBackoffMaxSeconds: 40
   resources:
     requests:
       cpu: 100m

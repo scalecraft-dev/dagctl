@@ -13,6 +13,13 @@ class ExecutorConfig:
     executor: str = "sqlmesh"
     poll_interval_seconds: int = 60
     max_retries: int = 3
+    # Daemon only. After a task has used up its retries in one run, wait this
+    # long before planning the same work again, doubling after each further
+    # failed run up to the maximum. 0 disables the wait.
+    failure_backoff_seconds: int = 300
+    failure_backoff_max_seconds: int = 3600
+    # Task history older than this is deleted from the state database.
+    history_retention_days: int = 30
     event_handler: EventHandler = field(default_factory=JSONEventHandler)
     db_path: Path | None = None
 
@@ -102,6 +109,17 @@ def validate_dispatch(config: "ExecutorConfig") -> None:
     Kept as an explicit call (not __post_init__) so partial configs can still be
     constructed directly — e.g. in tests — and validated only when a run starts.
     """
+    for name, minimum in (
+        ("failure_backoff_seconds", 0),
+        ("failure_backoff_max_seconds", 0),
+        ("history_retention_days", 1),
+    ):
+        value = getattr(config, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ConfigError(
+                f"execution.{name} must be a whole number of at least {minimum} "
+                f"(got {value!r})."
+            )
     timeout = config.health_liveness_timeout_seconds
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ConfigError(

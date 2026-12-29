@@ -84,6 +84,9 @@ def apply_config_to_kwargs(
             "poll_interval_seconds": "poll_interval_seconds",
             "heartbeat_interval": "heartbeat_interval_seconds",
             "heartbeat_interval_seconds": "heartbeat_interval_seconds",
+            "failure_backoff_seconds": "failure_backoff_seconds",
+            "failure_backoff_max_seconds": "failure_backoff_max_seconds",
+            "history_retention_days": "history_retention_days",
         }
         for yaml_key, config_key in execution_map.items():
             if yaml_key in execution_section:
@@ -203,6 +206,7 @@ _KNOWN_K8S_KEYS = {
 _KNOWN_EXECUTION_KEYS = {
     "max_retries", "poll_interval_seconds", "poll_interval",
     "heartbeat_interval_seconds", "heartbeat_interval",
+    "failure_backoff_seconds", "failure_backoff_max_seconds", "history_retention_days",
 }
 
 _KNOWN_LEADER_KEYS = {

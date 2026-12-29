@@ -62,7 +62,15 @@ containerSecurityContext:
 
 scheduler:
   pollIntervalSeconds: 60
+  # Immediate retries of a failed task within one run.
   maxRetries: 3
+  # After that, the same work is left alone for this long before it is
+  # planned again; the wait doubles with every further failed run, up to the
+  # maximum. A model that keeps failing costs a few Jobs per wait, not per poll.
+  failureBackoffSeconds: 300
+  failureBackoffMaxSeconds: 3600
+  # Task history older than this is deleted from the scheduler's state file.
+  historyRetentionDays: 30
   healthPort: 8080
   # The scheduler is restarted after this long without progress. Loading the
   # project and checking intervals is one uninterrupted step: keep this well

@@ -81,6 +81,25 @@ def _unrecorded_task(executor, project_path) -> IntervalTask:
     )
 
 
+def _recorded_task(ctx) -> IntervalTask:
+    """A task for one day that the environment has already filled."""
+    env = ctx.state_sync.get_environment("prod")
+    info = next(s for s in env.snapshots if "events_by_day" in str(s.name))
+    snapshot = ctx.state_sync.get_snapshots([info.snapshot_id])[info.snapshot_id]
+    start_ms = snapshot.intervals[0][0]
+    end_ms = start_ms + 24 * 3600 * 1000
+    assert end_ms <= snapshot.intervals[0][1]
+    return IntervalTask(
+        task_id=make_task_id(str(info.name), start_ms, end_ms),
+        run_id="test-run",
+        model_fqn=str(info.name),
+        interval_start_ms=start_ms,
+        interval_end_ms=end_ms,
+        state=TaskState.RUNNING,
+        dependencies=frozenset(),
+    )
+
+
 class TestEnvironmentChangedDuringRun:
     """SQLMesh exits the run when a plan replaces the environment part-way.
     The task is only done if its interval ended up recorded."""
@@ -113,8 +132,7 @@ class TestEnvironmentChangedDuringRun:
     )
     def test_interval_already_recorded_is_a_success(self, executor, simple_project, interruption):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(n for n in ctx.models if "events_by_day" in str(n))
-        task = _make_synthetic_task(str(events_fqn))  # long since backfilled
+        task = _recorded_task(ctx)
 
         with patch.object(ctx, "run", side_effect=interruption):
             result = executor.execute(task, simple_project, "prod")

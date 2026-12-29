@@ -37,6 +37,9 @@ data:
     execution:
       poll_interval_seconds: {{ int .Values.scheduler.pollIntervalSeconds }}
       max_retries: {{ int .Values.scheduler.maxRetries }}
+      failure_backoff_seconds: {{ int .Values.scheduler.failureBackoffSeconds }}
+      failure_backoff_max_seconds: {{ int .Values.scheduler.failureBackoffMaxSeconds }}
+      history_retention_days: {{ int .Values.scheduler.historyRetentionDays }}
     health:
       port: {{ int .Values.scheduler.healthPort }}
       liveness_timeout_seconds: {{ int .Values.scheduler.livenessTimeoutSeconds }}

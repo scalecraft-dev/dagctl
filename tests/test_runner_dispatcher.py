@@ -507,7 +507,7 @@ class TestRunOnceK8s:
 
         assert result.status == "idle"
 
-    def test_run_once_k8s_deadlock(self, scheduler):
+    def test_run_once_k8s_blocked_by_a_failed_task_ends_as_failed(self, scheduler):
         task_a = _make_interval_task("model_a", 0, 1000)
         task_b = _make_interval_task(
             "model_b", 0, 1000, deps=frozenset([task_a.task_id])
@@ -541,7 +541,8 @@ class TestRunOnceK8s:
 
         result = runner.run_once_k8s()
 
-        assert result.status == "deadlocked"
+        assert result.status == "failed"
+        assert result.summary == {"failed": 1, "pending": 1}
 
 
 class TestDispatchFailureRollback:

@@ -33,6 +33,10 @@ class IntervalTask:
     completed_at: str | None = None
     heartbeat_at: str | None = None
     error_message: str | None = None
+    # Opaque identifier of the model definition this task runs (for SQLMesh,
+    # the snapshot identifier). A changed model gets a new one, so its failure
+    # history does not carry over to the fixed version.
+    version: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,8 @@ def make_task_id(
 @dataclass(frozen=True)
 class RunResult:
     run_id: str
-    status: Literal["idle", "completed", "failed", "deadlocked"]
+    status: Literal[
+        "idle", "completed", "failed", "deadlocked", "interrupted", "waiting"
+    ]
     summary: dict[str, int]
     duration_ms: int

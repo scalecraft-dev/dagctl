@@ -120,5 +120,11 @@ def render_task_logs(task: IntervalTask, namespace: str) -> None:
         return
 
     log_text = fetch_logs_for_job(task.job_name, namespace)
-    click.echo(log_text if log_text else "  (pod logs unavailable — pod may have been deleted)")
+    if log_text:
+        click.echo(log_text)
+    else:
+        # No pod: it was cleaned up, or the Job was never accepted by the cluster.
+        click.echo("  (pod logs unavailable — the pod no longer exists or never started)")
+    if task.state.value == "failed" and task.error_message:
+        click.echo(f"  Error: {task.error_message}")
     click.echo()

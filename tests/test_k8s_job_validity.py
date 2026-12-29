@@ -205,3 +205,56 @@ def test_liveness_timeout_must_be_a_positive_number(value):
 
     with pytest.raises(ConfigError, match="liveness_timeout_seconds"):
         validate_dispatch(_config(health_liveness_timeout_seconds=value))
+
+
+def _pod_with_init_status(*, terminated=None, waiting=None):
+    init = MagicMock()
+    init.name = "git-sync"
+    init.state.terminated = terminated
+    init.state.waiting = waiting
+    pod = MagicMock()
+    pod.metadata.name = "dagctl-abc-xyz"
+    pod.status.reason = None
+    pod.status.init_container_statuses = [init]
+    pod.status.container_statuses = None
+    return pod
+
+
+def _failure_reason(pod) -> str:
+    batch_api = MagicMock()
+    batch_api.read_namespaced_job.return_value.status.conditions = None
+    core_api = MagicMock()
+    core_api.list_namespaced_pod.return_value.items = [pod]
+    with (
+        patch("dagctl._k8s.jobs.k8s_config"),
+        patch("dagctl._k8s.jobs.k8s_client.BatchV1Api", return_value=batch_api),
+        patch("dagctl._k8s.jobs.k8s_client.CoreV1Api", return_value=core_api),
+    ):
+        return K8sDispatcher(_config())._extract_failure_reason("dagctl-abc")
+
+
+def test_failed_init_container_is_named_as_the_reason_the_task_did_not_start():
+    terminated = MagicMock(exit_code=128, reason="Error", message="could not read Username")
+
+    reason = _failure_reason(_pod_with_init_status(terminated=terminated))
+
+    assert "init container 'git-sync' failed" in reason
+    assert "exit code 128" in reason
+    assert "could not read Username" in reason
+    assert "kubectl logs dagctl-abc-xyz -c git-sync" in reason
+
+
+def test_init_container_stuck_pulling_its_image_is_reported():
+    waiting = MagicMock(reason="ImagePullBackOff")
+
+    reason = _failure_reason(_pod_with_init_status(waiting=waiting))
+
+    assert "init container 'git-sync' is stuck (ImagePullBackOff)" in reason
+
+
+def test_successful_init_container_is_not_blamed():
+    terminated = MagicMock(exit_code=0, reason="Completed", message=None)
+
+    reason = _failure_reason(_pod_with_init_status(terminated=terminated))
+
+    assert "init container" not in reason

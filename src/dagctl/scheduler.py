@@ -80,3 +80,11 @@ class DependencyScheduler:
     def revert_to_pending(self, task_ids: list[str]) -> None:
         """Revert RUNNING tasks back to PENDING (e.g. dispatch failure)."""
         self._backend.revert_to_pending(task_ids)
+
+    def get_failure_streaks(
+        self, window_seconds: int
+    ) -> dict[tuple[str, str, int, int], tuple[int, float]]:
+        return self._backend.get_failure_streaks(window_seconds)
+
+    def prune_history(self, older_than_seconds: int) -> int:
+        return self._backend.prune(older_than_seconds)

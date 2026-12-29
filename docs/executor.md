@@ -140,6 +140,9 @@ execution:
   max_retries: 3              # retry attempts per failed task
   poll_interval_seconds: 60   # delay between cycles in continuous mode
   heartbeat_interval_seconds: 30
+  failure_backoff_seconds: 300        # daemon: wait before planning failed work again
+  failure_backoff_max_seconds: 3600   # the wait doubles per failed run, up to this
+  history_retention_days: 30          # task history kept in the state database
 
 k8s:
   namespace: dagctl-workers
@@ -237,6 +240,35 @@ runner polls Job status, reconciles in-flight Jobs on restart, recovers stale
 tasks, and (optionally) uses leader election so multiple daemon replicas
 coordinate. Requires `pip install 'dagctl[k8s]'` and `namespace`, `image`, and
 `service_account` set in `dagctl.yaml` (or via flags).
+
+### Failing work
+
+A task that fails is retried up to `execution.max_retries` times within the
+run. If it still fails, the run ends as `failed`, with everything that reads
+from it left pending.
+
+The continuous daemon then leaves that work alone for
+`execution.failure_backoff_seconds` (default 300) before planning it again,
+and doubles the wait after each further failed run, up to
+`execution.failure_backoff_max_seconds` (default 3600). Work that depends on
+it waits too; everything else carries on. A `task.deferred` event says when
+the next attempt is due. The wait does not apply to a changed model (a newly
+applied plan is tried straight away) or to `dagctl run --once`. Set
+`failure_backoff_seconds: 0` to plan failing work on every cycle.
+
+### Before the first plan
+
+If the target environment does not exist yet, the daemon reports
+`waiting_for_environment` and checks again every poll interval; it does not
+exit. `dagctl run --once` and `--dry-run` report it as an error.
+
+### State and history
+
+The scheduler's own bookkeeping lives in a SQLite file (`--state-db`, or
+`DAGCTL_STATE_DB`). Task history older than `execution.history_retention_days`
+(default 30) is deleted. `dagctl status` and `dagctl logs` read the same
+file, and take its location and the project path from `DAGCTL_STATE_DB` and
+`DAGCTL_PROJECT_PATH` when the flags are not given.
 
 ### Restarts and shutdown in `k8s` mode
 

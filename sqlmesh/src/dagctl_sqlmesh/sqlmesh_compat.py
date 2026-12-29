@@ -34,6 +34,26 @@ def is_execution_failure(result) -> bool:
     return result.is_failure
 
 
+def environment_exists(ctx: Context, environment: str) -> bool:
+    """Whether the environment is in state. False for a state store that has
+    never been initialised (no plan has ever been applied)."""
+    try:
+        return ctx.state_sync.get_environment(environment) is not None
+    except Exception:
+        try:
+            initialised = bool(ctx.state_sync.get_versions(validate=False).schema_version)
+        except Exception:
+            initialised = True
+        if initialised:
+            raise
+        return False
+
+
+def snapshot_version(snapshot) -> str:
+    """Changes whenever the model's definition does."""
+    return str(snapshot.identifier)
+
+
 def check_intervals_for_environment(ctx: Context, environment: str) -> dict:
     return ctx.check_intervals(
         environment=environment,
