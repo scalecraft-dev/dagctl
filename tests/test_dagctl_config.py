@@ -8,7 +8,7 @@ from typing import Any, Dict
 import pytest
 import yaml
 
-from dagctl.dagctl_config import DagctlConfig
+from dagctl.cloud.config import DagctlConfig
 
 
 class TestDagctlConfigInit:

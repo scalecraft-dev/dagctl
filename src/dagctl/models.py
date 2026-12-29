@@ -1,0 +1,76 @@
+import enum
+import hashlib
+from dataclasses import dataclass
+from typing import Literal
+
+
+class TaskState(str, enum.Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class Interval:
+    start_ms: int
+    end_ms: int
+
+
+@dataclass(frozen=True)
+class IntervalTask:
+    task_id: str
+    run_id: str
+    model_fqn: str
+    interval_start_ms: int
+    interval_end_ms: int
+    state: TaskState
+    dependencies: frozenset[str]
+    attempt: int = 0
+    max_retries: int = 3
+    job_name: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    heartbeat_at: str | None = None
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class TaskResult:
+    task_id: str
+    status: Literal["succeeded", "failed"]
+    error_message: str | None = None
+    duration_ms: int | None = None
+    rows_processed: int | None = None
+    bytes_processed: int | None = None
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    fqn: str
+    model_type: str
+    description: str | None = None
+    owner: str | None = None
+    tags: tuple[str, ...] | None = None
+    columns: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class DAGInfo:
+    models: tuple[ModelInfo, ...]
+    edges: tuple[tuple[str, str], ...]
+
+
+def make_task_id(
+    model_fqn: str, interval_start_ms: int, interval_end_ms: int, run_id: str = ""
+) -> str:
+    key = f"{model_fqn}:{interval_start_ms}:{interval_end_ms}:{run_id}"
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class RunResult:
+    run_id: str
+    status: Literal["idle", "completed", "failed", "deadlocked"]
+    summary: dict[str, int]
+    duration_ms: int

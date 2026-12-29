@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=70", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "dagctl"
-version = "0.4.1"
+version = "0.5.0.dev0"
 description = "CLI for dagctl, the hosted platform for running SQLMesh and dbt in production, with role-based access, approvals, Slack alerts, and a semantic layer over MCP. Connects local sqlmesh plan and run to your project's managed state."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 authors = [
     {name = "Scalecraft", email = "support@scalecraft.dev"}
@@ -20,7 +20,6 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -44,12 +43,21 @@ Repository = "https://github.com/scalecraft-dev/dagctl"
 Issues = "https://github.com/scalecraft-dev/dagctl/issues"
 
 [project.optional-dependencies]
+k8s = [
+    "kubernetes>=29.0,<32",
+    "pyyaml>=6.0",
+]
+# Kept so `pip install 'dagctl[cloud]'` still resolves; the hosted client's
+# dependencies are part of the base install.
+cloud = []
 dev = [
-    "pytest>=7.4.0",
-    "pytest-cov>=4.1.0",
-    "black>=23.0.0",
-    "ruff>=0.0.280",
-    "mypy>=1.4.0",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "pytest-mock>=3.12",
+    "pytest-timeout>=2.3",
+    "kubernetes>=29.0,<32",
+    "ruff>=0.4",
+    "mypy>=1.9",
     "build>=1.0.0",
     "twine>=4.0.0",
 ]
@@ -57,20 +65,17 @@ dev = [
 [project.scripts]
 dagctl = "dagctl.cli:main"
 
-[tool.setuptools]
-packages = ["dagctl"]
-
-[tool.black]
-line-length = 100
-target-version = ['py39', 'py310', 'py311']
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP"]
-ignore = []
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

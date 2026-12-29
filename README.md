@@ -18,7 +18,7 @@ This package is for SQLMesh projects. It signs you in to your dagctl organizatio
 
 ## Requirements
 
-- Python 3.9 or newer
+- Python 3.10 or newer
 - A dagctl organization. If you do not have one, start a 14-day free trial at <https://dagctl.io>.
 
 ## Installation
@@ -69,6 +69,19 @@ SQLMesh keeps track of what has run and what changed in a state database. dagctl
 The connection authenticates with a short-lived access token in place of a database password. A refresh token, stored in `~/.dagctl/` and readable only by you, keeps the session fresh. `dagctl auth logout` removes it.
 
 If a project environment is protected, `get_state_connection()` refuses to connect when SQLMesh targets that environment from your machine unless you are one of its approved users. Deploy to protected environments through dagctl so the change goes through approval.
+
+## Open-source executor
+
+This package also contains an interval-aware pipeline executor that you can run yourself, with no dagctl account. It breaks a SQLMesh project into per-model, per-interval tasks and runs them in dependency order, in-process or as Kubernetes Jobs.
+
+The executor is under active development and not yet released to PyPI. Install it from a checkout of this repository:
+
+```bash
+pip install -e '.[k8s]' -e ./sqlmesh
+dagctl run --environment dev --dry-run
+```
+
+See the [executor guide](https://github.com/scalecraft-dev/dagctl/blob/main/docs/executor.md). The SQLMesh plugin lives in [`sqlmesh/`](https://github.com/scalecraft-dev/dagctl/tree/main/sqlmesh).
 
 ## Documentation
 

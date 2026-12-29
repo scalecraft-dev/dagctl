@@ -1,0 +1,11 @@
+gateways:
+  duckdb:
+    connection:
+      type: duckdb
+      database: db.duckdb
+
+default_gateway: duckdb
+
+model_defaults:
+  dialect: duckdb
+  start: 2024-01-01

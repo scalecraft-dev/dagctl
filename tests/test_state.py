@@ -8,8 +8,8 @@ from unittest import mock
 import pytest
 import requests
 
-from dagctl.dagctl_config import DagctlConfig
-from dagctl.state import (
+from dagctl.cloud.config import DagctlConfig
+from dagctl.cloud.state import (
     _compute_state_credentials,
     _refresh_auth_token,
     get_fresh_token,
@@ -69,7 +69,7 @@ class TestComputeStateCredentials:
 class TestRefreshAuthToken:
     """Test _refresh_auth_token function."""
 
-    @mock.patch("dagctl.state.requests.post")
+    @mock.patch("dagctl.cloud.state.requests.post")
     def test_refresh_token_success(self, mock_post, temp_dagctl_home: Path):
         """Test successful token refresh."""
         config = DagctlConfig()
@@ -91,7 +91,7 @@ class TestRefreshAuthToken:
         assert "expires_at" in new_tokens
         assert "refresh_token" in new_tokens  # Should preserve old refresh token
 
-    @mock.patch("dagctl.state.requests.post")
+    @mock.patch("dagctl.cloud.state.requests.post")
     def test_refresh_token_failure(self, mock_post, temp_dagctl_home: Path):
         """Test failed token refresh."""
         config = DagctlConfig()
@@ -108,7 +108,7 @@ class TestRefreshAuthToken:
         with pytest.raises(RuntimeError, match="Token refresh failed"):
             _refresh_auth_token(config, "invalid_token", insecure=False)
 
-    @mock.patch("dagctl.state.requests.post")
+    @mock.patch("dagctl.cloud.state.requests.post")
     def test_refresh_token_network_error(self, mock_post, temp_dagctl_home: Path):
         """Test network error during token refresh."""
         config = DagctlConfig()
@@ -119,7 +119,7 @@ class TestRefreshAuthToken:
         with pytest.raises(RuntimeError, match="Network error refreshing token"):
             _refresh_auth_token(config, "refresh_token", insecure=False)
 
-    @mock.patch("dagctl.state.requests.post")
+    @mock.patch("dagctl.cloud.state.requests.post")
     def test_refresh_token_saves_to_config(self, mock_post, temp_dagctl_home: Path):
         """Test that refreshed tokens are saved to config."""
         config = DagctlConfig()
@@ -162,7 +162,7 @@ class TestGetFreshToken:
         with pytest.raises(RuntimeError, match="Not authenticated"):
             get_fresh_token(config, insecure=False)
 
-    @mock.patch("dagctl.state._refresh_auth_token")
+    @mock.patch("dagctl.cloud.state._refresh_auth_token")
     def test_get_fresh_token_expired_refreshes(
         self, mock_refresh, temp_dagctl_home: Path, expired_auth_tokens: Dict[str, Any]
     ):
@@ -198,7 +198,7 @@ class TestGetFreshToken:
         with pytest.raises(RuntimeError, match="no refresh token available"):
             get_fresh_token(config, insecure=False)
 
-    @mock.patch("dagctl.state._refresh_auth_token")
+    @mock.patch("dagctl.cloud.state._refresh_auth_token")
     def test_get_fresh_token_expiring_soon_refreshes(
         self, mock_refresh, temp_dagctl_home: Path
     ):
@@ -316,7 +316,7 @@ class TestGetStateConnection:
         with pytest.raises(RuntimeError, match="No project set"):
             get_state_connection()
 
-    @mock.patch("dagctl.state.get_fresh_token")
+    @mock.patch("dagctl.cloud.state.get_fresh_token")
     def test_get_state_connection_refreshes_token(
         self, mock_get_fresh, temp_dagctl_home: Path, sample_auth_tokens: Dict[str, Any]
     ):

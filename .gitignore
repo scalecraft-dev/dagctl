@@ -55,3 +55,9 @@ dmypy.json
 # OS
 .DS_Store
 Thumbs.db
+
+# Local SQLMesh / DuckDB artifacts
+*.duckdb
+*.duckdb.wal
+.cache/
+.dagctl/

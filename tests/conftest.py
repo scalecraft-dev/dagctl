@@ -17,10 +17,10 @@ def temp_dagctl_home(tmp_path: Path, monkeypatch) -> Path:
     (dagctl_dir / "credentials").mkdir(mode=0o700)
     
     # Patch the DagctlConfig class to use this temp directory
-    monkeypatch.setattr("dagctl.dagctl_config.DagctlConfig.CONFIG_DIR", dagctl_dir)
-    monkeypatch.setattr("dagctl.dagctl_config.DagctlConfig.AUTH_FILE", dagctl_dir / "auth.json")
-    monkeypatch.setattr("dagctl.dagctl_config.DagctlConfig.CONFIG_FILE", dagctl_dir / "config.yaml")
-    monkeypatch.setattr("dagctl.dagctl_config.DagctlConfig.CREDENTIALS_DIR", dagctl_dir / "credentials")
+    monkeypatch.setattr("dagctl.cloud.config.DagctlConfig.CONFIG_DIR", dagctl_dir)
+    monkeypatch.setattr("dagctl.cloud.config.DagctlConfig.AUTH_FILE", dagctl_dir / "auth.json")
+    monkeypatch.setattr("dagctl.cloud.config.DagctlConfig.CONFIG_FILE", dagctl_dir / "config.yaml")
+    monkeypatch.setattr("dagctl.cloud.config.DagctlConfig.CREDENTIALS_DIR", dagctl_dir / "credentials")
     
     return dagctl_dir
 

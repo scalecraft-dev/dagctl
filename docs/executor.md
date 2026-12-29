@@ -1,0 +1,305 @@
+# dagctl executor
+
+Interval-aware pipeline executor for data platforms.
+
+dagctl decomposes a SQLMesh project's DAG into per-model, per-interval tasks,
+tracks each task in a local state database, and runs them in dependency order —
+in-process for local development, or fanned out to Kubernetes Jobs for
+production. It handles retries, stale-task recovery, and crash resume.
+
+Engine support is pluggable via an executor plugin system. SQLMesh is the
+reference executor (`dagctl-sqlmesh`).
+
+## How It Works
+
+```
+dagctl run --environment dev
+   │
+   ├─ executor.check_intervals()   → finds every model interval that is missing
+   │                                  for the target environment
+   ├─ scheduler.store_run()        → writes the task graph to .dagctl/state.db
+   └─ runner loop                  → executes runnable tasks (deps satisfied)
+        ├─ in-process dispatch     → runs each task in this process (default)
+        └─ k8s dispatch            → submits a Kubernetes Job per task batch
+```
+
+Each task is one model over one time interval. The scheduler only releases a
+task once its upstream tasks have succeeded, so the DAG is respected across the
+whole run. State lives in SQLite at `{project}/.dagctl/state.db` — this is
+dagctl's own bookkeeping and is independent of SQLMesh's own state backend.
+
+## Installation
+
+```bash
+# CLI + SQLMesh executor, from a checkout of this repository
+# (the executor is not yet released to PyPI)
+pip install -e . -e ./sqlmesh
+
+# Optional extras
+pip install 'dagctl[k8s]'     # Kubernetes dispatch
+```
+
+The SQLMesh executor registers itself through the `dagctl.executors` entry
+point, so `dagctl run` auto-detects it. Confirm what's installed:
+
+```bash
+python -c "import importlib.metadata as m; \
+  print([e.name for e in m.entry_points(group='dagctl.executors')])"
+# ['sqlmesh']
+```
+
+## Quick Start
+
+From the root of a SQLMesh project:
+
+```bash
+# 1. See what intervals are missing (no execution)
+dagctl run --environment dev --dry-run
+
+# 2. Run a single cycle and exit
+dagctl run --environment dev --once
+
+# 3. Inspect the most recent run
+dagctl status
+
+# 4. Pull logs for a run or task
+dagctl logs --latest
+```
+
+Without `--once`, `dagctl run` stays resident and re-checks for missing
+intervals every `poll_interval_seconds` (default 60).
+
+## Commands
+
+### `dagctl run`
+
+Run missing pipeline intervals.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--project-path PATH` | `.` | SQLMesh project directory. |
+| `--environment NAME` | *(required)* | Target environment (e.g. `prod`, `dev`). |
+| `--once` | off | Run a single cycle then exit. |
+| `--dry-run` | off | Show what would run, grouped by model, without executing. |
+| `--executor NAME` | auto | Executor plugin. Auto-detected when only one is installed. |
+| `--poll-interval N` | `60` | Seconds between cycles in continuous mode. |
+| `--state-db PATH` | `{project}/.dagctl/state.db` | SQLite state database path. |
+| `--output {console,json}` | auto | Output format (console for a TTY, json for pipes). |
+| `--dispatch {in-process,k8s}` | `in-process` | Where tasks execute. |
+| `--k8s-namespace NAME` | — | Namespace for worker Jobs (k8s dispatch). |
+| `--k8s-image IMAGE` | — | Container image for worker pods (k8s dispatch). |
+| `--k8s-service-account NAME` | — | ServiceAccount for worker pods (k8s dispatch). |
+| `--max-concurrent-jobs N` | `4` | Max Jobs in flight simultaneously (k8s dispatch). |
+| `--leader-election` | off | Enable Lease-based leader election (multi-replica daemon). |
+| `--health-port N` | `8080` | Port for `/healthz` and `/readyz`. |
+
+### `dagctl status`
+
+Show execution state from the most recent run.
+
+```bash
+dagctl status
+dagctl status --output json
+dagctl status --state-db /path/to/state.db
+```
+
+### `dagctl logs`
+
+Retrieve logs for a run or task. `TARGET` may be a `run_id` (all tasks) or a
+`task_id` (one task). For k8s-dispatched tasks this fetches pod logs from the
+cluster; for in-process tasks it shows recorded state.
+
+```bash
+dagctl logs --latest
+dagctl logs <run_id>
+dagctl logs <task_id> --namespace dagctl-workers
+```
+
+### `dagctl worker`
+
+The entrypoint executed inside a Kubernetes Job pod. It reads tasks from the
+`DAGCTL_TASKS` environment variable. You normally never call this directly, but
+it is useful for debugging a single task locally:
+
+```bash
+DAGCTL_TASKS='[{"task_id":"t1","model_fqn":"db.my_model","interval_start_ms":0,"interval_end_ms":1}]' \
+  dagctl worker --environment dev --project-path .
+```
+
+## Project Configuration (`dagctl.yaml`)
+
+Drop a `dagctl.yaml` in the project root to set defaults. CLI flags always
+override file values. Unrecognized keys are logged as warnings.
+
+```yaml
+# Dispatch mode: "in-process" (default) or "k8s"
+dispatch: in-process
+
+execution:
+  max_retries: 3              # retry attempts per failed task
+  poll_interval_seconds: 60   # delay between cycles in continuous mode
+  heartbeat_interval_seconds: 30
+
+k8s:
+  namespace: dagctl-workers
+  image: my-registry/dagctl-worker:latest
+  service_account: dagctl-worker
+  cpu_request: "500m"
+  memory_request: "1Gi"
+  cpu_limit: "2"
+  memory_limit: "4Gi"
+  active_deadline_seconds: 14400
+  ttl_seconds_after_finished: 86400
+  max_concurrent_jobs: 4
+  batch_size_limit: 24
+  worker_env:                 # extra env injected into worker pods
+    - name: SNOWFLAKE_ACCOUNT
+      value: "abc123.us-east-1"
+
+leader_election:              # for a multi-replica daemon
+  enabled: false
+  lease_name: dagctl-daemon-leader
+  lease_duration: 30
+  renew_deadline: 20
+  retry_period: 5
+
+health:
+  port: 8080
+```
+
+## Dispatch Modes
+
+**`in-process`** (default) — tasks run sequentially in the `dagctl run` process.
+Ideal for local development and small projects. No cluster required.
+
+**`k8s`** — each batch of runnable tasks is submitted as a Kubernetes Job. The
+runner polls Job status, reconciles in-flight Jobs on restart, recovers stale
+tasks, and (optionally) uses leader election so multiple daemon replicas
+coordinate. Requires `pip install 'dagctl[k8s]'` and `namespace`, `image`, and
+`service_account` set in `dagctl.yaml` (or via flags).
+
+## Writing an Executor Plugin
+
+An executor is any class implementing the `Executor` protocol:
+
+```python
+from dagctl.models import DAGInfo, IntervalTask, TaskResult
+
+class MyExecutor:
+    def check_intervals(self, project_path: str, environment: str) -> list[IntervalTask]: ...
+    def execute(self, task: IntervalTask, project_path: str, environment: str) -> TaskResult: ...
+    def get_dag(self, project_path: str, environment: str) -> DAGInfo: ...
+```
+
+Register it via an entry point so `dagctl run` can discover it:
+
+```toml
+# pyproject.toml
+[project.entry-points."dagctl.executors"]
+myengine = "my_package:MyExecutor"
+```
+
+With multiple executors installed, select one with `--executor myengine`.
+
+## Cloud (hosted state)
+
+The base install includes OAuth authentication and a hosted SQLMesh
+**state** backend served through dagctl's pg-proxy. This is separate from the
+executor's own SQLite bookkeeping — it configures where *SQLMesh* keeps its
+state.
+
+```bash
+# Authenticate
+dagctl cloud auth login --org acme
+dagctl cloud auth status
+dagctl cloud auth logout
+
+# Set the active project
+dagctl cloud use-project my-project
+dagctl cloud use-project my-project -k     # skip SSL verification (dev)
+
+# Generate / inspect SQLMesh config
+dagctl cloud config generate               # config.yaml → config.py
+dagctl cloud config current
+```
+
+In your SQLMesh `config.py`, wire the state connection through dagctl. It
+auto-refreshes the JWT and resolves the org/project from `~/.dagctl/`:
+
+```python
+import os
+from dagctl import get_state_connection
+from sqlmesh.core.config import Config
+
+gateways = {
+    "snowflake": {
+        "connection": {
+            "type": "snowflake",
+            "account": os.environ.get("SNOWFLAKE_ACCOUNT"),
+            "user": os.environ.get("SNOWFLAKE_USER"),
+            # ...
+        },
+        "state_connection": get_state_connection(),   # hosted state via pg-proxy
+    },
+}
+
+config = Config(gateways=gateways, default_gateway="snowflake")
+```
+
+For a fully local setup with no cloud dependency, point `state_connection` at a
+local backend instead (e.g. `{"type": "duckdb", "database": ".dagctl/sqlmesh_state.db"}`)
+and skip the auth steps entirely.
+
+### `get_state_connection()`
+
+Returns a PostgreSQL connection dict for SQLMesh's hosted state, refreshing the
+JWT when expired:
+
+```python
+{
+    "type": "postgres",
+    "host": "<your dagctl state endpoint>",
+    "port": 5432,
+    "database": "org_acme_myproject",
+    "user": "acme/myproject",
+    "password": "<jwt-token>",
+    "sslmode": "require",
+}
+```
+
+Parameters: `gateway` (optional, defaults to current project), `insecure`
+(optional, skips SSL verification for dev).
+
+### Configuration directory
+
+```
+~/.dagctl/
+├── config.yaml   # current org/project context
+└── auth.json     # OAuth tokens (0600 permissions)
+```
+
+## Troubleshooting
+
+**"No dagctl executors installed."** — Install an executor plugin:
+`pip install ./sqlmesh` from a checkout of this repository.
+
+**"Multiple executors installed."** — Disambiguate with `--executor <name>`.
+
+**"K8s dispatch requires namespace, image, service_account."** — Set them in
+`dagctl.yaml` under `k8s:`, or pass `--k8s-namespace/--k8s-image/--k8s-service-account`.
+
+**"No runs found. State database does not exist."** — Nothing has run yet for
+this project, or you're pointing at the wrong `--state-db` / `--project-path`.
+
+**"Not authenticated."** — Only relevant when your SQLMesh `config.py` uses
+`get_state_connection()` for hosted state. Run `dagctl cloud auth login --org <org>`,
+or switch to a local state backend.
+
+## License
+
+Apache-2.0
+
+## Support
+
+- Documentation: https://docs.dagctl.io
+- Email: support@scalecraft.dev

@@ -3,7 +3,7 @@
 import base64
 import hashlib
 
-from dagctl.auth_commands import generate_pkce_pair
+from dagctl.cloud.auth import generate_pkce_pair
 
 
 class TestGeneratePKCEPair:
