@@ -66,40 +66,78 @@ class TestUnfinalizedEnvironment:
         assert "not finalized" in result.error_message
 
 
-class TestSystemExitHandling:
-    def test_returns_succeeded_on_system_exit(self, executor, simple_project):
-        ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
-        task = _make_synthetic_task(str(events_fqn))
+def _unrecorded_task(executor, project_path) -> IntervalTask:
+    """A task for an interval that is really missing in the environment."""
+    tasks = executor.check_intervals(project_path, "prod")
+    task = next(t for t in tasks if "events_by_day" in t.model_fqn)
+    return IntervalTask(
+        task_id=task.task_id,
+        run_id="test-run",
+        model_fqn=task.model_fqn,
+        interval_start_ms=task.interval_start_ms,
+        interval_end_ms=task.interval_end_ms,
+        state=TaskState.RUNNING,
+        dependencies=frozenset(),
+    )
 
-        with patch.object(ctx, "run", side_effect=SystemExit(1)):
-            result = executor.execute(task, simple_project, "prod")
 
-        assert result.status == "succeeded"
+def _recorded_task(ctx) -> IntervalTask:
+    """A task for one day that the environment has already filled."""
+    env = ctx.state_sync.get_environment("prod")
+    info = next(s for s in env.snapshots if "events_by_day" in str(s.name))
+    snapshot = ctx.state_sync.get_snapshots([info.snapshot_id])[info.snapshot_id]
+    start_ms = snapshot.intervals[0][0]
+    end_ms = start_ms + 24 * 3600 * 1000
+    assert end_ms <= snapshot.intervals[0][1]
+    return IntervalTask(
+        task_id=make_task_id(str(info.name), start_ms, end_ms),
+        run_id="test-run",
+        model_fqn=str(info.name),
+        interval_start_ms=start_ms,
+        interval_end_ms=end_ms,
+        state=TaskState.RUNNING,
+        dependencies=frozenset(),
+    )
+
+
+class TestEnvironmentChangedDuringRun:
+    """SQLMesh exits the run when a plan replaces the environment part-way.
+    The task is only done if its interval ended up recorded."""
+
+    @pytest.mark.parametrize(
+        "interruption",
+        [
+            SystemExit(1),
+            UnboundLocalError("local variable 'completion_status' referenced before assignment"),
+        ],
+    )
+    def test_interval_left_missing_is_a_failure(
+        self, executor, simple_project_with_gaps, interruption
+    ):
+        task = _unrecorded_task(executor, simple_project_with_gaps)
+
+        with patch.object(executor._ctx, "run", side_effect=interruption):
+            result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "failed"
         assert "modified during execution" in result.error_message
         assert result.duration_ms is not None
 
-
-class TestUnboundLocalErrorHandling:
-    def test_returns_succeeded_on_completion_status_error(self, executor, simple_project):
+    @pytest.mark.parametrize(
+        "interruption",
+        [
+            SystemExit(1),
+            UnboundLocalError("local variable 'completion_status' referenced before assignment"),
+        ],
+    )
+    def test_interval_already_recorded_is_a_success(self, executor, simple_project, interruption):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
-        task = _make_synthetic_task(str(events_fqn))
+        task = _recorded_task(ctx)
 
-        with patch.object(
-            ctx, "run",
-            side_effect=UnboundLocalError(
-                "local variable 'completion_status' referenced before assignment"
-            ),
-        ):
+        with patch.object(ctx, "run", side_effect=interruption):
             result = executor.execute(task, simple_project, "prod")
 
         assert result.status == "succeeded"
-        assert "modified during execution" in result.error_message
 
     def test_reraises_other_unbound_local_errors(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
@@ -111,6 +149,50 @@ class TestUnboundLocalErrorHandling:
         with patch.object(ctx, "run", side_effect=UnboundLocalError("some_other_variable")):
             with pytest.raises(UnboundLocalError, match="some_other_variable"):
                 executor.execute(task, simple_project, "prod")
+
+
+class TestNothingToRun:
+    """SQLMesh returns without error when it decides nothing is due. That is
+    only a success if the interval is in fact recorded."""
+
+    def test_nothing_run_and_interval_still_missing_is_a_failure(
+        self, executor, simple_project_with_gaps
+    ):
+        task = _unrecorded_task(executor, simple_project_with_gaps)
+        nothing_to_do = MagicMock(is_failure=False)
+
+        with patch.object(executor._ctx, "run", return_value=nothing_to_do):
+            result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "failed"
+        assert "still missing" in result.error_message
+
+    def test_nothing_run_because_someone_else_filled_it_is_a_success(
+        self, executor, simple_project_with_gaps
+    ):
+        from dagctl_sqlmesh import SQLMeshExecutor
+
+        task = _unrecorded_task(executor, simple_project_with_gaps)
+        other = SQLMeshExecutor()
+        try:
+            assert other.execute(task, simple_project_with_gaps, "prod").status == "succeeded"
+        finally:
+            other.close()
+
+        result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "succeeded"
+
+    def test_real_run_of_a_missing_interval_records_it(self, executor, simple_project_with_gaps):
+        task = _unrecorded_task(executor, simple_project_with_gaps)
+
+        result = executor.execute(task, simple_project_with_gaps, "prod")
+
+        assert result.status == "succeeded", result.error_message
+        remaining = executor.check_intervals(simple_project_with_gaps, "prod")
+        assert (task.model_fqn, task.interval_start_ms) not in {
+            (t.model_fqn, t.interval_start_ms) for t in remaining
+        }
 
 
 class TestExecutionFailure:

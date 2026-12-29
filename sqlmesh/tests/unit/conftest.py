@@ -13,6 +13,23 @@ SIMPLE_PROJECT = FIXTURES_DIR / "test_project"
 COMPLEX_PROJECT = FIXTURES_DIR / "complex_project"
 
 
+def _copy_project(source: Path, tmp_path: Path) -> Path:
+    """Copy a fixture project and give it a database file of its own.
+
+    The fixture configs name the DuckDB file by a relative path, which DuckDB
+    resolves against the working directory: without this every test would
+    share one database (and one SQLMesh state) in whatever directory pytest
+    was started from.
+    """
+    project = tmp_path / source.name
+    shutil.copytree(source, project)
+    config = project / "config.yaml"
+    config.write_text(
+        config.read_text().replace("database: db.duckdb", f"database: {project / 'db.duckdb'}")
+    )
+    return project
+
+
 def _apply_plan(project_path: str, allow_destructive=None):
     from sqlmesh import Context
     from sqlmesh.utils import sys_path
@@ -44,8 +61,7 @@ def executor():
 
 @pytest.fixture()
 def simple_project(tmp_path):
-    project = tmp_path / "test_project"
-    shutil.copytree(SIMPLE_PROJECT, project)
+    project = _copy_project(SIMPLE_PROJECT, tmp_path)
     ctx = _apply_plan(str(project))
     ctx.close()
     return str(project)
@@ -53,8 +69,7 @@ def simple_project(tmp_path):
 
 @pytest.fixture()
 def simple_project_with_gaps(tmp_path):
-    project = tmp_path / "test_project"
-    shutil.copytree(SIMPLE_PROJECT, project)
+    project = _copy_project(SIMPLE_PROJECT, tmp_path)
     ctx = _apply_plan(str(project))
     _remove_intervals(ctx, ["events_by_day", "daily_summary"])
     ctx.close()
@@ -63,8 +78,7 @@ def simple_project_with_gaps(tmp_path):
 
 @pytest.fixture()
 def complex_project(tmp_path):
-    project = tmp_path / "complex_project"
-    shutil.copytree(COMPLEX_PROJECT, project)
+    project = _copy_project(COMPLEX_PROJECT, tmp_path)
     ctx = _apply_plan(str(project), allow_destructive=["test_db.mart_user_dim"])
     ctx.close()
     return str(project)
@@ -72,8 +86,7 @@ def complex_project(tmp_path):
 
 @pytest.fixture()
 def complex_project_with_gaps(tmp_path):
-    project = tmp_path / "complex_project"
-    shutil.copytree(COMPLEX_PROJECT, project)
+    project = _copy_project(COMPLEX_PROJECT, tmp_path)
     ctx = _apply_plan(str(project), allow_destructive=["test_db.mart_user_dim"])
     _remove_intervals(ctx, [
         "int_events_hourly", "int_user_sessions",

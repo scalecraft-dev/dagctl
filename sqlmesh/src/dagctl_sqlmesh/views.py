@@ -1,97 +1,60 @@
-"""VIEW-through transitive dependency resolution.
+"""Dependencies between the models that have work to do.
 
-Consolidates the two existing copies (runner/scheduler.py:103-156
-and queue/populator.py:363-485) into a single implementation.
+Everything here is read from the environment's snapshots in SQLMesh state,
+never from the project files on disk. The scheduler and the workers run what
+the environment says; the files in the image may be older or newer than the
+plan that was last applied, and must not be able to change execution order.
 """
 
 import logging
-from typing import Optional
+from collections.abc import Mapping
+from typing import Any
+
+from .sqlmesh_compat import is_view_model
 
 logger = logging.getLogger(__name__)
 
 
-def resolve_dep_through_views(
-    ctx,
-    dep_name: str,
-    candidate_set: set[str],
-    visited: set[str],
-    unresolved_deps: Optional[set[str]] = None,
-) -> set[str]:
-    """Resolve a dependency transitively through VIEW/EMBEDDED models.
+def _is_passed_through(snapshot: Any) -> bool:
+    """True for models that never run as tasks (plain views, embedded models).
 
-    If dep_name is in candidate_set, return it directly.
-    If dep_name is a VIEW not in candidate_set, walk its depends_on recursively.
-    If dep_name is a non-VIEW not in candidate_set, return empty.
+    A model that reads one of these effectively reads what it reads, so
+    dependencies are followed through it.
     """
-    if dep_name in visited:
-        return set()
-    visited.add(dep_name)
-
-    if dep_name in candidate_set:
-        return {dep_name}
-
-    try:
-        model = ctx.get_model(dep_name)
-        if model is None:
-            logger.debug(f"Model not found during dependency resolution: {dep_name}")
-            if unresolved_deps is not None:
-                unresolved_deps.add(dep_name)
-            return set()
-
-        kind_name = ""
-        if hasattr(model, "kind") and model.kind is not None:
-            kind_name = model.kind.name if hasattr(model.kind, "name") else str(model.kind)
-
-        if kind_name.upper() not in ("VIEW", "EMBEDDED"):
-            return set()
-
-        resolved: set[str] = set()
-        if hasattr(model, "depends_on") and model.depends_on:
-            for transitive_dep in model.depends_on:
-                resolved |= resolve_dep_through_views(
-                    ctx, str(transitive_dep), candidate_set, visited, unresolved_deps
-                )
-        return resolved
-
-    except Exception as exc:
-        logger.error(f"Error resolving transitive dependency {dep_name}: {exc}")
-        return set()
+    return is_view_model(snapshot) or snapshot.is_embedded
 
 
-def compute_model_dependencies(
-    ctx, model_names: list[str]
+def compute_snapshot_dependencies(
+    snapshots_by_name: Mapping[str, Any], candidates: set[str]
 ) -> dict[str, set[str]]:
-    """Compute dependencies for models, resolving through VIEWs.
+    """For each candidate model, the candidate models it depends on.
 
-    Only includes dependencies that are also in model_names (models
-    with missing intervals). VIEW models between two incremental
-    models are resolved transitively.
+    `snapshots_by_name` holds every snapshot of the environment; `candidates`
+    are the models with missing intervals. A parent that is a candidate is a
+    dependency. A parent that is a view or embedded model is looked through.
+    Any other parent has nothing pending, so nothing needs to be waited for.
     """
-    model_name_set = set(model_names)
     dependencies: dict[str, set[str]] = {}
-    unresolved_deps: set[str] = set()
 
-    for model_name in model_names:
-        try:
-            model = ctx.get_model(model_name)
-            if model and hasattr(model, "depends_on") and model.depends_on:
-                resolved: set[str] = set()
-                visited: set[str] = set()
-                for dep in model.depends_on:
-                    resolved |= resolve_dep_through_views(
-                        ctx, str(dep), model_name_set, visited, unresolved_deps
-                    )
-                resolved.discard(model_name)
-                dependencies[model_name] = resolved
-            else:
-                dependencies[model_name] = set()
-        except Exception as exc:
-            logger.error(f"Error computing dependencies for {model_name}: {exc}")
-            dependencies[model_name] = set()
+    for name in candidates:
+        resolved: set[str] = set()
+        visited = {name}
+        pending = [str(parent.name) for parent in snapshots_by_name[name].parents]
 
-    if unresolved_deps:
-        logger.info(
-            f"Skipped {len(unresolved_deps)} external source(s): {sorted(unresolved_deps)}"
-        )
+        while pending:
+            parent_name = pending.pop()
+            if parent_name in visited:
+                continue
+            visited.add(parent_name)
+
+            if parent_name in candidates:
+                resolved.add(parent_name)
+                continue
+
+            parent = snapshots_by_name.get(parent_name)
+            if parent is not None and _is_passed_through(parent):
+                pending.extend(str(p.name) for p in parent.parents)
+
+        dependencies[name] = resolved
 
     return dependencies
