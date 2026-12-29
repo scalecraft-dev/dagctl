@@ -115,6 +115,26 @@ dagctl logs <run_id>
 dagctl logs <task_id> --namespace dagctl-workers
 ```
 
+### `dagctl apply`
+
+Make an environment match the project, without prompting. See
+[Applying changes](#applying-changes).
+
+```bash
+dagctl apply --environment prod
+dagctl apply --environment prod --skip-backfill   # make changes live empty; the scheduler fills them
+dagctl apply --environment prod --skip-tests
+```
+
+### `dagctl janitor`
+
+Remove expired environments and the tables nothing references any more. See
+[Cleanup](#cleanup-janitor).
+
+```bash
+dagctl janitor --project-path .
+```
+
 ### `dagctl worker`
 
 The entrypoint executed inside a Kubernetes Job pod. It reads tasks from the
@@ -210,6 +230,7 @@ health:
 (`app.kubernetes.io/name`, `app.kubernetes.io/managed-by`, `dagctl.io/*`).
 A pod template key of the wrong type stops `dagctl run` with an error naming
 the key.
+
 ## Cleanup (janitor)
 
 `dagctl run` does not remove expired environments or old model versions, so a
@@ -244,18 +265,27 @@ coordinate. Requires `pip install 'dagctl[k8s]'` and `namespace`, `image`, and
 ### Applying changes
 
 `dagctl run` only fills what the environment already defines. Changes to the
-project (new, changed or removed models) reach an environment through a plan:
+project reach an environment through a plan:
 
 ```bash
 dagctl apply --environment prod
 ```
 
-It compares the project with the environment and, if they differ, applies the
-difference without prompting: new and changed models are created, filled, and
-then made live. If nothing differs it does nothing; intervals that are merely
-due are left to the scheduler. The project's unit tests run first
-(`--skip-tests` to skip them). With `--skip-backfill`, new and changed models
-are made live empty and the scheduler fills them with its own Jobs; until
+It compares the project with the environment and applies the difference
+without prompting:
+
+- New and changed models are created, filled, and then made live.
+- **Models that are no longer in the project are removed from the
+  environment.** A project with no models at all is refused, since that is
+  nearly always a wrong path or an empty volume.
+- If nothing differs it does nothing.
+
+The project's unit tests run first (`--skip-tests` to skip them).
+
+Only what the change adds or modifies is filled, together with what those
+models read from. Other intervals that are merely due are left to the
+scheduler. With `--skip-backfill` nothing is filled: new and changed models
+are made live empty and the scheduler fills them with its own Jobs. Until
 then, anything reading the environment sees the empty tables.
 
 It is the non-interactive step for a deployment pipeline. Put the review or
@@ -264,23 +294,53 @@ approval you need in front of the pipeline that runs it.
 It can run while the scheduler is running:
 
 - While the change is being made live, the scheduler reports
-  `waiting_for_environment` and plans nothing.
-- A task that was running at that moment stops, is recorded as overtaken (it
-  does not count as a failure, and is not retried within its run), and its
-  run ends as `superseded`. The scheduler then plans again at once, against
-  the new environment.
+  `waiting_for_environment` and plans nothing. If an apply is interrupted at
+  that point the environment stays that way; applying again finishes it.
+- Every task carries the version of the model it was planned for. A worker
+  checks it before running and again before reporting: if the model has
+  changed or gone, or a plan is changing the environment, the task is
+  recorded as overtaken (`superseded`). That is not a failure: it is not
+  retried within its run, nothing more is started from that run, and the
+  scheduler plans again at once against the new environment. Work for
+  models the change did not touch carries on.
 - The scheduler and workers take the models to run, and their order, from the
-  environment, not from the project files in their image. An image that is
-  older or newer than the applied plan runs the applied plan.
+  environment, not from the project files in their image. They do not read
+  the project's model files at all. An image that is older or newer than the
+  applied plan runs the applied plan.
+
+One overlap remains. If a model that the change reads from has due intervals
+of its own, the apply fills them (it needs them to fill the change) and the
+scheduler may be filling them too. For the usual kinds of model that is
+wasted work, not wrong data: both write the same result. For a model that
+appends on every run it can mean duplicate rows. Use `--skip-backfill` when
+nothing may ever be filled twice.
 
 ### Task granularity
 
 A time-partitioned incremental model gets one task per due interval, so its
 intervals can be filled in parallel and tracked separately. Every other kind
-(full refresh, seed, unique key, slowly changing dimensions, and any model
-that reads its own earlier output) gets one task for each unbroken stretch of
-due intervals: a full refresh is rebuilt once however many intervals are due,
-and SQLMesh processes order-dependent models in order.
+gets one task for each unbroken stretch of due intervals, and SQLMesh
+decides how to process it:
+
+- a full refresh, seed or unique-key model is processed once however many
+  intervals are due;
+- a model that reads its own earlier output is processed in order;
+- a model with a `lookback` window re-reads that window together with its
+  newest interval, which is the only time SQLMesh does so.
+
+A task waits for every upstream task whose time range overlaps its own, and
+for the first run of an upstream that has never been loaded.
+
+A first interval that begins before the model's own `start` is joined to the
+one after it; SQLMesh does not run it by itself.
+
+### Environments and signals
+
+What is due is worked out the way `sqlmesh run` does it. In environments
+other than prod, forward-only changes are previews with their own record of
+what has been filled. A model with signals is planned only for the intervals
+its signals report as ready; a signal that raises holds back its own model
+for that cycle and is logged.
 
 ### Failing work
 

@@ -80,24 +80,39 @@ def run_worker(
                 interval_end_ms=d["interval_end_ms"],
                 state=TaskState.RUNNING,
                 dependencies=frozenset(),
+                version=d.get("version", ""),
             )
         )
 
     any_failed = False
+    overtaken: TaskResult | None = None
 
     for task in tasks:
         if shutdown_requested:
             logger.info("SIGTERM received, stopping after current task")
             break
 
-        try:
-            result = executor.execute(task, project_path, environment)
-        except Exception as e:
+        if overtaken is not None:
+            # The batch is one model, planned against an environment that has
+            # since changed. The rest of it is just as out of date: report it
+            # the same way instead of running it.
             result = TaskResult(
                 task_id=task.task_id,
                 status="failed",
-                error_message=str(e),
+                error_message=overtaken.error_message,
+                superseded=True,
             )
+        else:
+            try:
+                result = executor.execute(task, project_path, environment)
+            except Exception as e:
+                result = TaskResult(
+                    task_id=task.task_id,
+                    status="failed",
+                    error_message=str(e),
+                )
+            if result.superseded:
+                overtaken = result
 
         if result.status != "succeeded":
             any_failed = True

@@ -20,7 +20,8 @@ project:
   environment: ""       # REQUIRED - the environment to keep up to date, e.g. prod
   executor: sqlmesh
 
-# Environment for every pod that loads the project: scheduler, workers, janitor.
+# Environment for every pod that opens the project: scheduler, workers,
+# janitor and the apply Job.
 # Put warehouse and state-database settings here.
 # Entries must be `value`, `valueFrom.secretKeyRef` or `valueFrom.configMapKeyRef`.
 # Never put a secret in `value`: these entries are copied into a ConfigMap and
@@ -37,7 +38,7 @@ envFrom: []
 #  - secretRef:
 #      name: warehouse
 
-# Pod shape shared by the scheduler, workers and janitor, so that all three see
+# Pod shape shared by the scheduler, workers, janitor and apply Job, so that all see
 # the same project code. `scheduler.nodeSelector`, `scheduler.tolerations` and
 # `scheduler.affinity` override placement for the scheduler alone, e.g. to keep
 # it off a spot pool that the workers use.
@@ -133,7 +134,12 @@ worker:
 # matches the project. Runs with the worker service account.
 #
 # Off by default, because turning it on means that deploying an image deploys
-# its models: put your review in front of whatever changes image.tag.
+# its models, and REMOVES from the environment any model the image no longer
+# contains: put your review in front of whatever changes image.tag. (An image
+# whose project has no models at all is refused.)
+#
+# With Argo CD, enable pruning for this application: the Job only runs again
+# for an image if that image's previous Job was deleted.
 apply:
   enabled: false
   # Leave filling new and changed models to the scheduler's Jobs instead of

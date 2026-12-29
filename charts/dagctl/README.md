@@ -51,30 +51,46 @@ and removed models reach the environment through a plan. Two ways:
   `apply.enabled` off.
 - **From the cluster, on deploy.** Set `apply.enabled: true`. A Job runs
   `dagctl apply` once for each new image (or other change to its settings)
-  and does nothing when the environment already matches. Deploying an image
-  then deploys its models, so the review belongs in front of whatever
-  changes `image.tag`. The Job's name follows its content, which is what
-  makes it run again for a new image and not on an unrelated upgrade.
+  and does nothing when the environment already matches.
 
-Either way the scheduler keeps running: it takes the models and their order
-from the environment, waits while a change is being made live, and plans
-again once it is. The scheduler also waits, without failing, when no plan has
-been applied yet.
+With `apply.enabled`, deploying an image deploys its models, **including
+removing from the environment any model that is no longer in the image**.
+Put the review in front of whatever changes `image.tag`. An image whose
+project has no models at all is refused.
 
-By default the apply fills new and changed models itself before making them
-live. With `apply.skipBackfill: true` it makes them live empty and the
-scheduler fills them with its Jobs; readers see empty tables until then.
+How the Job behaves:
+
+- Its name is derived from its own content, which is what makes it run again
+  for a new image and not on an unrelated upgrade.
+- The previous image's Job has to be deleted for that to work. Helm does it.
+  **Argo CD must have pruning enabled** for this application; without it,
+  going back to an earlier image finds that image's old, finished Job still
+  there and applies nothing.
+- A failed apply is not retried, and upgrading again with nothing changed
+  does not rerun it. Fix the cause and delete the failed Job, or deploy a new
+  image.
+- By default it fills what the change adds or modifies before making it live.
+  With `apply.skipBackfill: true` it makes the change live empty and the
+  scheduler fills it with its Jobs; readers see empty tables until then.
+
+Either way the scheduler keeps running. It takes the models and their order
+from the environment, waits while a change is being made live, drops work
+that was planned for a model that has since changed, and plans again. It also
+waits, without failing, when no plan has been applied yet. If it stays in
+`waiting_for_environment` saying a plan is changing the environment while no
+apply is running, an apply was interrupted: run it again.
 
 ## Credentials
 
-Every pod that loads the project needs to reach the warehouse and the
-engine's state database: the scheduler, the workers and the janitor. Two ways:
+Every pod that opens the project needs to reach the warehouse and the
+engine's state database: the scheduler, the workers, the janitor and the
+apply Job. Two ways:
 
 - **Cloud identity.** Annotate the service accounts
   (`scheduler.serviceAccount.annotations`, `worker.serviceAccount.annotations`)
-  for GKE Workload Identity or EKS IAM roles. The janitor uses the worker
-  service account.
-- **Secrets.** List them under `env` / `envFrom`; they are added to all three.
+  for GKE Workload Identity or EKS IAM roles. The janitor and the apply Job
+  use the worker service account.
+- **Secrets.** List them under `env` / `envFrom`; they are added to all four.
 
 ## Project code
 
@@ -84,8 +100,8 @@ writes its cache, so the project files themselves can stay read-only
 (`project.cacheVolume.enabled`).
 
 To deliver the project another way (for example a git-sync init container),
-set `volumes`, `volumeMounts` and `initContainers`; they are applied to all
-three pod types. Pin the init container to a commit, not a branch: each worker
+set `volumes`, `volumeMounts` and `initContainers`; they are applied to every
+pod type. Pin the init container to a commit, not a branch: each worker
 Job fetches the code when it starts, while the scheduler keeps what it loaded
 at startup, so a moving branch means they can disagree.
 

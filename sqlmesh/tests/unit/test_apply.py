@@ -3,10 +3,10 @@
 from pathlib import Path
 
 import pytest
+from dagctl.executor import EnvironmentNotReadyError, SupportsApply
 from sqlmesh import Context
 from sqlmesh.utils import sys_path
 
-from dagctl.executor import EnvironmentNotReadyError, SupportsApply
 from dagctl_sqlmesh import SQLMeshExecutor
 
 
@@ -154,3 +154,73 @@ def test_task_started_while_a_plan_is_changing_the_environment_is_superseded(exe
 
     assert result.status == "failed"
     assert result.superseded, "a task overtaken by a plan must not count as a real failure"
+
+
+# ---------------------------------------------------------------------------
+# What an apply fills, and what it refuses
+# ---------------------------------------------------------------------------
+
+
+def _make_newest_interval_due(project, model_substring: str) -> None:
+    with sys_path(Path(project)):
+        ctx = Context(paths=[project])
+    try:
+        snapshot = next(s for s in ctx.snapshots.values() if model_substring in s.name)
+        end = snapshot.intervals[-1][1]
+        ctx.state_sync.remove_intervals([(snapshot, (end - 24 * 3600 * 1000, end))])
+    finally:
+        ctx.close()
+
+
+@pytest.fixture()
+def project_with_an_unrelated_model(project):
+    (Path(project) / "models" / "other.sql").write_text(
+        "MODEL (name t.other, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), "
+        "cron '@daily', start '2 days ago');\nSELECT @start_ds::DATE AS ds, 1 AS n\n"
+    )
+    return project
+
+
+def test_apply_fills_what_changed_and_leaves_other_due_work_to_the_scheduler(
+    executor, project_with_an_unrelated_model
+):
+    """Left to itself a plan also fills whatever else is due. That is the
+    scheduler's work, and may be running in its Jobs at that very moment."""
+    project = project_with_an_unrelated_model
+    executor.apply(project, "prod")
+    _make_newest_interval_due(project, "other")
+    (Path(project) / "models" / "up.sql").write_text(
+        "MODEL (name t.up, kind FULL, cron '@daily', start '2 days ago');\nSELECT 2 AS x\n"
+    )
+
+    executor.apply(project, "prod")
+
+    assert _query(project, "SELECT x FROM t.down") == [(2,)], "the change was not filled"
+    assert _models(executor.check_intervals(project, "prod")) == ["other"]
+
+
+def test_removing_a_model_is_reported_and_fills_nothing_else(
+    executor, project_with_an_unrelated_model
+):
+    project = project_with_an_unrelated_model
+    executor.apply(project, "prod")
+    _make_newest_interval_due(project, "other")
+    (Path(project) / "models" / "down.sql").unlink()
+
+    summary = executor.apply(project, "prod")
+
+    assert summary == "Applied to 'prod': 0 added, 0 modified, 1 removed."
+    assert _models(executor.check_intervals(project, "prod")) == ["other"]
+
+
+def test_project_with_no_models_is_refused(executor, project):
+    """An empty project is a wrong path or an empty volume far more often than
+    a wish to drop every model, and nothing would ask before doing it."""
+    executor.apply(project, "prod")
+    for model in (Path(project) / "models").glob("*.sql"):
+        model.unlink()
+
+    with pytest.raises(RuntimeError, match="contains no models"):
+        executor.apply(project, "prod")
+
+    assert len(executor.get_dag(project, "prod").models) == 2, "the environment was changed"

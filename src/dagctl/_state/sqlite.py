@@ -63,20 +63,29 @@ class SQLiteBackend:
         self._conn.commit()
 
     def _migrate(self) -> None:
-        """Add columns that databases created by earlier versions lack."""
+        """Add columns that databases created by earlier versions lack.
+
+        Several processes can open the same file at once (the scheduler, and
+        `dagctl status` or `logs` beside it), so each addition tolerates
+        another process having made it first.
+        """
+        def add_column(definition: str) -> bool:
+            try:
+                self._conn.execute(f"ALTER TABLE interval_tasks ADD COLUMN {definition}")
+                return True
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+                return False
+
         columns = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(interval_tasks)")
         }
         if "version" not in columns:
-            self._conn.execute(
-                "ALTER TABLE interval_tasks ADD COLUMN version TEXT NOT NULL DEFAULT ''"
-            )
+            add_column("version TEXT NOT NULL DEFAULT ''")
         if "superseded" not in columns:
-            self._conn.execute(
-                "ALTER TABLE interval_tasks ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0"
-            )
-        if "created_at" not in columns:
-            self._conn.execute("ALTER TABLE interval_tasks ADD COLUMN created_at TEXT")
+            add_column("superseded INTEGER NOT NULL DEFAULT 0")
+        if "created_at" not in columns and add_column("created_at TEXT"):
             # Existing rows have no creation time; count their age from now.
             self._conn.execute(
                 "UPDATE interval_tasks SET created_at = datetime('now') WHERE created_at IS NULL"

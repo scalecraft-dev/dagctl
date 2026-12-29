@@ -1,5 +1,6 @@
 /* Sleeps for e2e_ctl.settings['slow_seconds'], to hold a worker Job open
-   while the test restarts the scheduler. */
+   while the test restarts the scheduler, and records each time it really
+   runs so the test can tell if the work was done more than once. */
 MODEL (
   name e2e.slow,
   kind FULL,
@@ -15,4 +16,9 @@ SELECT
     WHERE
       s.key = 'slow_seconds'
   ))::TEXT AS slept,
-  1::INT AS n
+  1::INT AS n;
+
+@IF(
+  @runtime_stage = 'evaluating',
+  INSERT INTO e2e_ctl.runs (model) VALUES ('slow')
+)

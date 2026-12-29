@@ -222,18 +222,23 @@ def unaligned_start_project(tmp_path):
     return str(project), int(start.timestamp() * 1000)
 
 
-def test_interval_that_begins_before_the_model_start_is_never_planned(
+def test_first_interval_that_begins_before_the_model_start_is_joined_to_the_next(
     executor, unaligned_start_project
 ):
-    """SQLMesh reports that first, partial day as missing but will not run it
-    on its own. Planning it meant a worker that did nothing, reported success,
-    and was dispatched again every cycle."""
+    """SQLMesh will not run that first, partial day by itself (what is left of
+    it after the start is shorter than a day), but it does fill it together
+    with the day after. Planned alone it was a worker that did nothing and
+    was dispatched again every cycle; dropped, the day was never filled."""
     project, start_ms = unaligned_start_project
 
-    tasks = executor.check_intervals(project, "prod")
+    tasks = sorted(executor.check_intervals(project, "prod"), key=lambda t: t.interval_start_ms)
 
-    assert len(tasks) == 2, "the two full days after the start are due"
-    assert all(t.interval_start_ms >= start_ms for t in tasks)
+    assert len(tasks) == 2
+    joined, last = tasks
+    assert joined.interval_start_ms < start_ms < joined.interval_end_ms
+    assert joined.interval_end_ms - joined.interval_start_ms == 2 * DAY
+    assert last.interval_start_ms == joined.interval_end_ms
+    assert last.interval_end_ms - last.interval_start_ms == DAY
 
 
 def test_running_everything_planned_leaves_nothing_planned(executor, unaligned_start_project):

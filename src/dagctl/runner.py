@@ -78,6 +78,9 @@ class Runner:
         # The rest of the run was planned against the old environment, so
         # nothing more is started from it.
         self._run_superseded = False
+        # (model, version) -> next attempt already announced, so that a deferral
+        # is reported when it starts or moves and not again on every poll.
+        self._announced_deferrals: dict[tuple[str, str], float] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -746,6 +749,8 @@ class Runner:
 
         now = time.time()
         held: set[str] = set()
+        # model -> (latest next attempt, failed runs, tasks held, version)
+        by_model: dict[str, tuple[float, int, int, str]] = {}
         for task in tasks:
             streak = streaks.get(
                 (task.model_fqn, task.version, task.interval_start_ms, task.interval_end_ms)
@@ -758,23 +763,34 @@ class Runner:
             if now >= retry_at:
                 continue
             held.add(task.task_id)
+            latest, most, count, _ = by_model.get(task.model_fqn, (0.0, 0, 0, ""))
+            by_model[task.model_fqn] = (
+                max(latest, retry_at), max(most, failures), count + 1, task.version
+            )
+
+        announced: dict[tuple[str, str], float] = {}
+        for model_fqn, (retry_at, failures, count, version) in by_model.items():
+            key = (model_fqn, version)
+            announced[key] = retry_at
+            if self._announced_deferrals.get(key) == retry_at:
+                continue
             next_attempt = datetime.fromtimestamp(retry_at, tz=timezone.utc)
             self._emit(
                 event_type="task.deferred",
-                task_id=task.task_id,
-                model_fqn=task.model_fqn,
+                model_fqn=model_fqn,
                 data=TaskEventData(
-                    model_fqn=task.model_fqn,
-                    interval_start_ms=task.interval_start_ms,
-                    interval_end_ms=task.interval_end_ms,
+                    model_fqn=model_fqn,
+                    interval_start_ms=0,
+                    interval_end_ms=0,
                     attempt_number=failures,
                     will_retry=True,
                     error_message=(
-                        f"Failed in {failures} run(s); next attempt after "
+                        f"{count} task(s) failed in {failures} run(s); next attempt after "
                         f"{next_attempt:%Y-%m-%d %H:%M:%S} UTC."
                     ),
                 ),
             )
+        self._announced_deferrals = announced
         if not held:
             return tasks
 

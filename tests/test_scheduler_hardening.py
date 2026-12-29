@@ -610,3 +610,152 @@ def test_run_whose_last_task_was_overtaken_is_superseded_not_failed(backend):
     runner = _runner(backend, project)
 
     assert runner.run_once().status == "superseded"
+
+
+# ---------------------------------------------------------------------------
+# Work planned against an environment that has since changed
+# ---------------------------------------------------------------------------
+
+
+def test_the_model_version_travels_to_the_worker_and_into_the_executor(capsys):
+    """The worker can only refuse out-of-date work if it is told which version
+    of the model the work was planned for."""
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from kubernetes import client as k8s_client
+
+    from dagctl.worker import run_worker
+
+    config = ExecutorConfig(
+        project_path="/app/project", environment="prod", dispatch_mode="k8s",
+        k8s_namespace="ns", k8s_image="img:1", k8s_service_account="sa",
+    )
+    batch_api = MagicMock()
+    with (
+        patch("dagctl._k8s.jobs.k8s_config"),
+        patch("dagctl._k8s.jobs.k8s_client.BatchV1Api", return_value=batch_api),
+        patch("dagctl._k8s.jobs.k8s_client.CoreV1Api"),
+    ):
+        from dagctl._k8s.jobs import K8sDispatcher
+
+        K8sDispatcher(config).dispatch([_task("m", version="abc123")], "r", config, job_name="j")
+    job = k8s_client.ApiClient().sanitize_for_serialization(
+        batch_api.create_namespaced_job.call_args.kwargs["body"]
+    )
+    container = job["spec"]["template"]["spec"]["containers"][0]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    assert json.loads(env["DAGCTL_TASKS"])[0]["version"] == "abc123"
+
+    seen = []
+
+    class Recorder:
+        def execute(self, task, project_path, environment):
+            seen.append(task.version)
+            return TaskResult(task_id=task.task_id, status="succeeded")
+
+    assert run_worker(Recorder(), tasks_json=env["DAGCTL_TASKS"]) == 0
+    assert seen == ["abc123"]
+
+
+def test_worker_stops_running_a_batch_once_it_is_overtaken(capsys):
+    from dagctl._result_parser import parse_results
+    from dagctl.worker import run_worker
+
+    executed = []
+
+    class OvertakenOnSecond:
+        def execute(self, task, project_path, environment):
+            executed.append(task.task_id)
+            if task.task_id == "t2":
+                return TaskResult(
+                    task_id="t2", status="failed", superseded=True,
+                    error_message="m has changed in environment 'prod'",
+                )
+            return TaskResult(task_id=task.task_id, status="succeeded")
+
+    tasks_json = (
+        "["
+        + ",".join(
+            f'{{"task_id": "t{i}", "model_fqn": "m", "interval_start_ms": {i}, '
+            f'"interval_end_ms": {i + 1}}}'
+            for i in (1, 2, 3, 4)
+        )
+        + "]"
+    )
+    assert run_worker(OvertakenOnSecond(), tasks_json=tasks_json) == 1
+
+    results = parse_results(capsys.readouterr().out.splitlines())
+    assert executed == ["t1", "t2"], "work was run after the batch was known to be out of date"
+    assert results["t1"].status == "succeeded"
+    for task_id in ("t2", "t3", "t4"):
+        assert results[task_id].superseded, task_id
+        assert "has changed" in results[task_id].error_message
+
+
+def test_deferral_is_announced_when_it_starts_and_when_it_moves_not_on_every_poll(backend):
+    broken = _task("broken")
+    project, events = Project([broken], failing={"broken"}), Events()
+    runner = _runner(backend, project, events=events, failure_backoff_seconds=100)
+
+    runner.run_once()
+    for _ in range(4):
+        runner.run_once()
+    assert len(events.of("task.deferred")) == 1
+
+    _age_failures(backend, 101)      # the wait passes; it fails again; a longer wait starts
+    runner.run_once()
+    for _ in range(3):
+        runner.run_once()
+    assert len(events.of("task.deferred")) == 2
+    assert project.executed.count("broken") == 2
+
+
+def test_schema_upgrade_tolerates_another_process_having_made_it_first(tmp_path):
+    """`dagctl status` can open an old database at the same moment as the
+    scheduler; whichever comes second must not fail on the column existing."""
+    backend = SQLiteBackend(tmp_path / "state.db")
+
+    class StaleView:
+        """A connection that reports the table as it was before the upgrade."""
+
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *args):
+            if sql.startswith("PRAGMA table_info"):
+                return [{"name": "task_id"}, {"name": "run_id"}]
+            return self._real.execute(sql, *args)
+
+    real = backend._conn
+    backend._conn = StaleView(real)
+    try:
+        backend._migrate()
+    finally:
+        backend._conn = real
+        backend.close()
+
+
+def test_apply_command_stops_on_sigterm_instead_of_ignoring_it(tmp_path):
+    """As the first process in a container SIGTERM is ignored unless handled,
+    which left a replaced apply Job running beside its replacement."""
+    import signal as signal_module
+
+    class Applier:
+        def apply(self, project_path, environment, **kwargs):
+            return "No changes."
+
+    with (
+        mock.patch("dagctl.executor.resolve_executor", return_value=Applier),
+        mock.patch("signal.signal") as install,
+    ):
+        result = CliRunner().invoke(
+            cli, ["apply", "--environment", "prod", "--project-path", str(tmp_path)]
+        )
+
+    assert result.exit_code == 0, result.output
+    handlers = [c.args[1] for c in install.call_args_list if c.args[0] == signal_module.SIGTERM]
+    assert handlers, "no SIGTERM handler installed"
+    with pytest.raises(SystemExit) as stopped:
+        handlers[0](signal_module.SIGTERM, None)
+    assert stopped.value.code == 143
