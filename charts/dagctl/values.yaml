@@ -142,6 +142,11 @@ apply:
   skipBackfill: false
   # Do not run the project's unit tests before applying.
   skipTests: false
+  # Applying is the one step that reads every model in the project. SQLMesh
+  # does that with one process per CPU core of the node, whatever this pod's
+  # CPU limit, and each process needs memory: a few hundred models on a large
+  # node can need several GiB. 1 reads them in a single process instead.
+  loadProcesses: 1
   activeDeadlineSeconds: 14400
   resources:
     requests:

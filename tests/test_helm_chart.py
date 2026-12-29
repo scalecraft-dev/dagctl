@@ -491,3 +491,13 @@ def test_apply_job_name_fits_for_the_longest_release_name():
     job = _apply_job([d for d in yaml.safe_load_all(out) if d])
 
     assert len(job["metadata"]["name"]) <= 63
+
+
+def test_apply_job_limits_how_many_processes_read_the_project(tmp_path):
+    def fork_workers(values):
+        job = _apply_job(_render(values={"apply": {"enabled": True, **values}}, tmp_path=tmp_path))
+        env = job["spec"]["template"]["spec"]["containers"][0]["env"]
+        return [e["value"] for e in env if e["name"] == "MAX_FORK_WORKERS"]
+
+    assert fork_workers({}) == ["1"]
+    assert fork_workers({"loadProcesses": 4}) == ["4"]

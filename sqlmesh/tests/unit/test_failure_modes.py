@@ -27,6 +27,12 @@ def _make_synthetic_task(model_fqn: str) -> IntervalTask:
     )
 
 
+def _model_fqn(ctx, short_name: str) -> str:
+    """Full name of a model in the prod environment (project files are not loaded)."""
+    env = ctx.state_sync.get_environment("prod")
+    return next(str(s.name) for s in env.snapshots if short_name in str(s.name))
+
+
 def _warm_executor(executor, project_path):
     """Ensure executor has a cached context so we can mock ctx.run."""
     executor.get_dag(project_path, "prod")
@@ -36,9 +42,7 @@ def _warm_executor(executor, project_path):
 class TestUnfinalizedEnvironment:
     def test_returns_failed_when_env_not_finalized(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         with patch("dagctl_sqlmesh.executor.get_environment_state") as mock_env:
@@ -50,9 +54,7 @@ class TestUnfinalizedEnvironment:
 
     def test_returns_failed_when_finalized_ts_is_none(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         class FakeEnv:
@@ -142,9 +144,7 @@ class TestEnvironmentChangedDuringRun:
 
     def test_reraises_other_unbound_local_errors(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         with patch.object(ctx, "run", side_effect=UnboundLocalError("some_other_variable")):
@@ -200,9 +200,7 @@ class TestNothingToRun:
 class TestExecutionFailure:
     def test_general_exception_returns_failed(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         with patch.object(ctx, "run", side_effect=RuntimeError("connection timeout")):
@@ -214,9 +212,7 @@ class TestExecutionFailure:
 
     def test_is_execution_failure_returns_failed(self, executor, simple_project):
         ctx = _warm_executor(executor, simple_project)
-        events_fqn = next(
-            n for n in ctx.models if "events_by_day" in str(n)
-        )
+        events_fqn = _model_fqn(ctx, "events_by_day")
         task = _make_synthetic_task(str(events_fqn))
 
         mock_result = MagicMock()

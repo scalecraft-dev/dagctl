@@ -70,6 +70,17 @@ def check_intervals_for_environment(ctx: Context, environment: str) -> dict:
     )
 
 
+def environment_snapshots(ctx: Context, environment: str) -> dict | None:
+    """Every snapshot of the environment by name, or None if it does not exist."""
+    env = ctx.state_sync.get_environment(environment)
+    if env is None:
+        return None
+    return {
+        str(snapshot.name): snapshot
+        for snapshot in ctx.state_sync.get_snapshots(env.snapshots).values()
+    }
+
+
 def get_environment_state(ctx: Context, environment: str):
     return ctx.state_sync.get_environment(environment)
 

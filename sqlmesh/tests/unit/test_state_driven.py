@@ -408,3 +408,17 @@ def test_merge_keeps_separate_stretches_apart():
         (0, 2 * DAY),
         (3 * DAY, 4 * DAY),
     ]
+
+
+def test_scheduling_and_running_never_read_the_projects_model_files(
+    executor, complex_project_with_gaps
+):
+    """Reading every model costs seconds to minutes and hundreds of megabytes,
+    in every worker Job. Nothing here needs it: the work comes from state."""
+    tasks = executor.check_intervals(complex_project_with_gaps, "prod")
+    task = next(t for t in tasks if not t.dependencies)
+    assert executor.execute(task, complex_project_with_gaps, "prod").status == "succeeded"
+    executor.run_janitor(complex_project_with_gaps)
+
+    assert len(executor._ctx.models) == 0
+    assert len(executor.get_dag(complex_project_with_gaps, "prod").models) > 0

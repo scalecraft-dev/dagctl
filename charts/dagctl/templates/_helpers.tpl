@@ -135,6 +135,8 @@ template:
         env:
           - name: PYTHONUNBUFFERED
             value: "1"
+          - name: MAX_FORK_WORKERS
+            value: {{ int .Values.apply.loadProcesses | quote }}
           {{- with .Values.env }}
           {{- toYaml . | nindent 10 }}
           {{- end }}

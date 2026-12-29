@@ -10,11 +10,13 @@ from pathlib import Path
 from sqlmesh import Context
 from sqlmesh.utils import sys_path
 
+from dagctl.executor import EnvironmentNotReadyError
 from dagctl.models import DAGInfo, IntervalTask, ModelInfo, TaskResult
 
 from .console import StatsCapturingConsole
 from .graph import TaskGraphBuilder
 from .sqlmesh_compat import (
+    environment_snapshots,
     get_environment_state,
     interval_is_recorded,
     is_execution_failure,
@@ -52,7 +54,14 @@ class SQLMeshExecutor:
                         return self._ctx, self._console
                     with sys_path(Path(project_path)):
                         console = StatsCapturingConsole()
-                        ctx = Context(paths=[project_path])
+                        # The project's models are deliberately not loaded.
+                        # What to run, and in what order, comes from the
+                        # environment's snapshots in state; only the project's
+                        # configuration (connections, notifications) is needed
+                        # here. Parsing every model costs seconds to minutes
+                        # and hundreds of megabytes per process, in every
+                        # worker Job, and would add nothing.
+                        ctx = Context(paths=[project_path], load=False)
                         ctx.console = console
                     self._ctx = ctx
                     self._console = console
@@ -235,24 +244,30 @@ class SQLMeshExecutor:
             raise RuntimeError("SQLMesh janitor did not complete")
 
     def get_dag(self, project_path: str, environment: str) -> DAGInfo:
+        """The models of the environment and the edges between them, from state."""
         ctx, _ = self._get_or_create_context(project_path)
+        snapshots = environment_snapshots(ctx, environment)
+        if snapshots is None:
+            raise EnvironmentNotReadyError(
+                f"Environment '{environment}' does not exist in SQLMesh state."
+            )
+
         models = []
         edges = []
-        for fqn, model in ctx.models.items():
-            model_type = ""
-            if hasattr(model, "kind") and model.kind is not None:
-                model_type = model.kind.name if hasattr(model.kind, "name") else str(model.kind)
+        for name, snapshot in snapshots.items():
+            if not snapshot.is_model:
+                continue
+            model = snapshot.model
             models.append(
                 ModelInfo(
-                    fqn=str(fqn),
-                    model_type=model_type,
-                    description=getattr(model, "description", None),
-                    owner=getattr(model, "owner", None),
+                    fqn=name,
+                    model_type=model.kind.name,
+                    description=model.description,
+                    owner=model.owner,
                 )
             )
-            if hasattr(model, "depends_on") and model.depends_on:
-                for dep in model.depends_on:
-                    edges.append((str(dep), str(fqn)))
+            for parent in snapshot.parents:
+                edges.append((str(parent.name), name))
 
         return DAGInfo(models=tuple(models), edges=tuple(edges))
 
