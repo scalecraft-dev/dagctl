@@ -1,0 +1,110 @@
+# One image is used for the scheduler, the worker Jobs and the janitor. It must
+# contain dagctl, an executor plugin (dagctl-sqlmesh) and - unless you deliver
+# the project through `volumes` + `initContainers` - your project's code.
+image:
+  repository: ""        # REQUIRED
+  tag: ""               # REQUIRED
+  pullPolicy: IfNotPresent
+imagePullSecrets: []    # list of Secret names
+
+nameOverride: ""
+fullnameOverride: ""
+
+project:
+  path: /app/project    # where the project lives inside the image
+  environment: ""       # REQUIRED - the environment to keep up to date, e.g. prod
+  executor: sqlmesh
+
+# Environment for every pod that loads the project: scheduler, workers, janitor.
+# Put warehouse and state-database settings here.
+# Entries must be `value`, `valueFrom.secretKeyRef` or `valueFrom.configMapKeyRef`.
+env: []
+#  - name: SNOWFLAKE_ACCOUNT
+#    value: abc123
+#  - name: SNOWFLAKE_PASSWORD
+#    valueFrom:
+#      secretKeyRef:
+#        name: warehouse
+#        key: password
+envFrom: []
+#  - secretRef:
+#      name: warehouse
+
+# Pod shape shared by the scheduler, workers and janitor, so that all three see
+# the same project code and run on the same nodes.
+volumes: []
+volumeMounts: []
+initContainers: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+scheduler:
+  pollIntervalSeconds: 60
+  maxRetries: 3
+  healthPort: 8080
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+  podLabels: {}
+  podAnnotations: {}
+  # Seconds the scheduler is given to stop cleanly. Running Jobs are not
+  # interrupted; the next scheduler pod picks them up.
+  terminationGracePeriodSeconds: 60
+  serviceAccount:
+    create: true
+    name: ""            # defaults to <release>-dagctl
+    annotations: {}
+
+# The scheduler's own bookkeeping (SQLite). It is a single-writer file, so the
+# chart always runs exactly one scheduler pod and replaces it on upgrade.
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: ""      # cluster default when empty
+  existingClaim: ""
+
+worker:
+  maxConcurrentJobs: 4
+  batchSizeLimit: 24
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 86400
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  podLabels: {}
+  podAnnotations: {}
+  serviceAccount:
+    create: true
+    name: ""            # defaults to <release>-dagctl-worker
+    # e.g. iam.gke.io/gcp-service-account or eks.amazonaws.com/role-arn
+    annotations: {}
+
+# Removes expired environments and unreferenced tables. Runs with the worker
+# service account.
+janitor:
+  enabled: true
+  schedule: "17 3 * * *"
+  activeDeadlineSeconds: 3600
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 2Gi

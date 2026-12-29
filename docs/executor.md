@@ -217,6 +217,11 @@ environments and the physical tables no environment references any more). It
 exits non-zero if the cleanup fails. On Kubernetes, run it as a daily CronJob
 using the same image, service account and credentials as the worker pods.
 
+## Deploying on Kubernetes
+
+The [Helm chart](../charts/dagctl/README.md) installs the scheduler, the
+janitor CronJob, service accounts, RBAC and the state volume for one project.
+
 ## Dispatch Modes
 
 **`in-process`** (default) — tasks run sequentially in the `dagctl run` process.

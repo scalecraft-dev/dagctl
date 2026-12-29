@@ -1,0 +1,12 @@
+apiVersion: v2
+name: dagctl
+description: Runs a SQLMesh project on Kubernetes with the dagctl executor - one scheduler pod that fans work out to Jobs.
+type: application
+version: 0.1.0
+appVersion: "0.5.0"
+home: https://github.com/scalecraft-dev/dagctl
+sources:
+  - https://github.com/scalecraft-dev/dagctl
+keywords:
+  - sqlmesh
+  - data-pipelines
