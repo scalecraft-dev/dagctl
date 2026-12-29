@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="helm not i
 
 
 def _render(values: dict | None = None, sets: dict | None = None, tmp_path=None) -> list[dict]:
-    cmd = ["helm", "template", "ape", str(CHART), "--namespace", "pipelines"]
+    cmd = ["helm", "template", "demo", str(CHART), "--namespace", "pipelines"]
     for key, value in {**REQUIRED, **(sets or {})}.items():
         cmd += ["--set-string", f"{key}={value}"]
     if values is not None:
@@ -97,7 +97,7 @@ FULL_VALUES = {
 
 def test_required_values_are_enforced():
     for missing in REQUIRED:
-        cmd = ["helm", "template", "ape", str(CHART)]
+        cmd = ["helm", "template", "demo", str(CHART)]
         for key, value in REQUIRED.items():
             if key != missing:
                 cmd += ["--set-string", f"{key}={value}"]
@@ -113,7 +113,7 @@ def test_default_render_produces_a_valid_dagctl_config_with_no_unknown_keys(capl
     assert config.dispatch_mode == "k8s"
     assert config.k8s_namespace == "pipelines"
     assert config.k8s_image == "registry.example/project:abc123"
-    assert config.k8s_service_account == "ape-dagctl-worker"
+    assert config.k8s_service_account == "demo-dagctl-worker"
 
 
 def test_scheduler_and_janitor_arguments_are_accepted_by_the_cli(tmp_path):
@@ -162,8 +162,8 @@ def test_only_the_scheduler_is_bound_to_the_job_role():
     deployment = _one(docs, "Deployment")
 
     assert binding["roleRef"]["name"] == role["metadata"]["name"]
-    assert [s["name"] for s in binding["subjects"]] == ["ape-dagctl"]
-    assert deployment["spec"]["template"]["spec"]["serviceAccountName"] == "ape-dagctl"
+    assert [s["name"] for s in binding["subjects"]] == ["demo-dagctl"]
+    assert deployment["spec"]["template"]["spec"]["serviceAccountName"] == "demo-dagctl"
     granted = {(r, v) for rule in role["rules"] for r in rule["resources"] for v in rule["verbs"]}
     assert ("jobs", "create") in granted and ("pods/log", "get") in granted
     assert not any(r in ("secrets", "configmaps") for r, _ in granted)
@@ -191,10 +191,10 @@ def test_shared_pod_settings_reach_scheduler_janitor_and_worker_jobs(tmp_path):
         assert container["securityContext"]["allowPrivilegeEscalation"] is False
         assert container["image"] == "registry.example/project:abc123"
 
-    assert worker["serviceAccountName"] == janitor_pod["serviceAccountName"] == "ape-dagctl-worker"
+    assert worker["serviceAccountName"] == janitor_pod["serviceAccountName"] == "demo-dagctl-worker"
     assert worker_template["metadata"]["labels"]["team"] == "data"
     assert worker_template["metadata"]["annotations"] == {"example.com/a": "true"}
-    worker_sa = _one(docs, "ServiceAccount", "ape-dagctl-worker")
+    worker_sa = _one(docs, "ServiceAccount", "demo-dagctl-worker")
     assert worker_sa["metadata"]["annotations"] == {"iam.gke.io/gcp-service-account": "w@p.iam"}
 
 
@@ -219,3 +219,136 @@ def test_existing_service_accounts_and_claim_are_used_not_created(tmp_path):
     assert _executor_config(docs).k8s_service_account == "work"
     volumes = {v["name"]: v for v in pod["volumes"]}
     assert volumes["state"]["persistentVolumeClaim"]["claimName"] == "my-claim"
+
+
+def _pods(docs):
+    return {
+        "scheduler": _one(docs, "Deployment")["spec"]["template"]["spec"],
+        "janitor": _one(docs, "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"],
+        "worker": _worker_job(_executor_config(docs))["spec"]["template"]["spec"],
+    }
+
+
+def test_every_pod_gets_a_writable_cache_under_the_project_path():
+    for name, pod in _pods(_render()).items():
+        mounts = {m["mountPath"]: m["name"] for m in pod["containers"][0]["volumeMounts"]}
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        assert mounts.get("/app/project/.cache") == "project-cache", name
+        assert volumes["project-cache"] == {"name": "project-cache", "emptyDir": {}}, name
+
+
+def test_cache_volume_can_be_turned_off(tmp_path):
+    docs = _render(values={"project": {"cacheVolume": {"enabled": False}}}, tmp_path=tmp_path)
+
+    for name, pod in _pods(docs).items():
+        mounts = [m["mountPath"] for m in pod["containers"][0].get("volumeMounts", [])]
+        assert "/app/project/.cache" not in mounts, name
+
+
+def test_liveness_timeout_reaches_the_scheduler_config(tmp_path):
+    docs = _render(values={"scheduler": {"livenessTimeoutSeconds": 1800}}, tmp_path=tmp_path)
+
+    assert _executor_config(docs).health_liveness_timeout_seconds == 1800
+
+
+def test_unquoted_numeric_image_tag_is_refused_not_mangled(tmp_path):
+    values_file = tmp_path / "values.yaml"
+    values_file.write_text(
+        "image:\n  repository: r\n  tag: 20261229\nproject:\n  environment: prod\n"
+    )
+    result = subprocess.run(
+        ["helm", "template", "demo", str(CHART), "-f", str(values_file)],
+        capture_output=True, text=True,
+    )
+
+    assert result.returncode != 0
+    assert "image.tag must be a string" in result.stderr
+
+
+def test_long_and_numeric_release_names_render_valid_object_names():
+    for release in ("r" * 53, "12345"):
+        cmd = ["helm", "template", release, str(CHART)]
+        for key, value in REQUIRED.items():
+            cmd += ["--set-string", f"{key}={value}"]
+        out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+        docs = [d for d in yaml.safe_load_all(out) if d]
+
+        assert len(_one(docs, "CronJob")["metadata"]["name"]) <= 52
+        for doc in docs:
+            assert len(doc["metadata"]["name"]) <= 63
+            instance = doc["metadata"]["labels"]["app.kubernetes.io/instance"]
+            assert isinstance(instance, str)
+
+
+def test_scheduler_pod_labels_cannot_break_the_deployment_selector(tmp_path):
+    docs = _render(
+        values={"scheduler": {"podLabels": {"app.kubernetes.io/component": "x", "team": "data"}}},
+        tmp_path=tmp_path,
+    )
+    deployment = _one(docs, "Deployment")
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+
+    assert labels["team"] == "data"
+    for key, value in deployment["spec"]["selector"]["matchLabels"].items():
+        assert labels[key] == value
+
+
+def test_scheduler_placement_can_differ_from_the_workers(tmp_path):
+    docs = _render(
+        values={
+            "nodeSelector": {"pool": "spot"},
+            "scheduler": {"nodeSelector": {"pool": "stable"}},
+        },
+        tmp_path=tmp_path,
+    )
+    pods = _pods(docs)
+
+    assert pods["scheduler"]["nodeSelector"] == {"pool": "stable"}
+    assert pods["worker"]["nodeSelector"] == {"pool": "spot"}
+    assert pods["janitor"]["nodeSelector"] == {"pool": "spot"}
+
+
+def test_removing_a_worker_resource_setting_is_a_clear_error(tmp_path):
+    values_file = tmp_path / "values.yaml"
+    values_file.write_text(yaml.safe_dump({"worker": {"resources": {"limits": {"cpu": None}}}}))
+    cmd = ["helm", "template", "demo", str(CHART), "-f", str(values_file)]
+    for key, value in REQUIRED.items():
+        cmd += ["--set-string", f"{key}={value}"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert "worker.resources.limits.cpu is required" in result.stderr
+
+
+def test_worker_service_account_has_no_api_token_and_scheduler_does():
+    docs = _render()
+
+    assert _one(docs, "ServiceAccount", "demo-dagctl-worker")["automountServiceAccountToken"] is False
+    assert "automountServiceAccountToken" not in _one(docs, "ServiceAccount", "demo-dagctl")
+
+
+def test_scheduler_role_covers_exactly_the_api_calls_the_dispatcher_makes():
+    """Every BatchV1/CoreV1 method the dispatcher calls must be granted, and
+    none may need a subresource the Role lacks (jobs/status was one)."""
+    import inspect
+
+    from dagctl._k8s import jobs, logs
+
+    source = inspect.getsource(jobs) + inspect.getsource(logs)
+    needed = {
+        "create_namespaced_job": ("jobs", "create"),
+        "read_namespaced_job": ("jobs", "get"),
+        "list_namespaced_job": ("jobs", "list"),
+        "delete_namespaced_job": ("jobs", "delete"),
+        "list_namespaced_pod": ("pods", "list"),
+        "read_namespaced_pod_log": ("pods/log", "get"),
+    }
+    import re
+
+    called = set(re.findall(r"\.((?:create|read|list|delete|patch|replace)_namespaced_\w+)\(", source))
+    assert called <= set(needed), f"unmapped Kubernetes API calls: {called - set(needed)}"
+
+    role = _one(_render(), "Role")
+    granted = {(r, v) for rule in role["rules"] for r in rule["resources"] for v in rule["verbs"]}
+    for method in called:
+        assert needed[method] in granted, method

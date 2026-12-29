@@ -17,11 +17,23 @@ image.
 
 ## Install
 
-Build an image that contains dagctl, the executor plugin and your project
-(see the repository `Dockerfile`), then:
+Build an image that contains dagctl, the executor plugin, your warehouse's
+SQLMesh extras and your project. The repository `Dockerfile` builds the base
+(dagctl and the plugin); derive your project image from it:
+
+```dockerfile
+FROM dagctl-base:latest            # docker build -t dagctl-base . (repository root)
+USER root
+# The engine extras your project config needs, e.g. bigquery, snowflake, postgres
+RUN pip install --no-cache-dir 'sqlmesh[postgres]'
+COPY --chown=1000:1000 . /app/project
+USER 1000
+```
+
+Then:
 
 ```bash
-helm install ape ./charts/dagctl \
+helm install demo ./charts/dagctl \
   --namespace data-pipelines --create-namespace \
   --set image.repository=registry.example/my-project \
   --set image.tag=2026-12-29 \
@@ -43,21 +55,37 @@ engine's state database: the scheduler, the workers and the janitor. Two ways:
 
 ## Project code
 
-By default the project is expected inside the image at `project.path`. To
-deliver it another way (for example a git-sync init container), set
-`volumes`, `volumeMounts` and `initContainers`; they are applied to all three
-pod types so each sees the same code.
+By default the project is expected inside the image at `project.path`. The
+chart mounts a scratch volume at `<project.path>/.cache`, where the engine
+writes its cache, so the project files themselves can stay read-only
+(`project.cacheVolume.enabled`).
+
+To deliver the project another way (for example a git-sync init container),
+set `volumes`, `volumeMounts` and `initContainers`; they are applied to all
+three pod types. Pin the init container to a commit, not a branch: each worker
+Job fetches the code when it starts, while the scheduler keeps what it loaded
+at startup, so a moving branch means they can disagree.
 
 ## State
 
 The scheduler keeps its bookkeeping in a SQLite file on a persistent volume
 (`persistence.*`). The chart always runs a single scheduler and replaces it
 (rather than rolling) on upgrade, because the file has one writer. Worker
-Jobs that are running during an upgrade keep running and are picked up by the
-new scheduler.
+Jobs that are running during an upgrade keep running; the new scheduler waits
+for them to finish before it plans new work.
 
 This is separate from the engine's own state (for SQLMesh, the state
 connection in your project config), which you provide.
+
+## Security
+
+The scheduler may create Jobs in its namespace under any service account
+there, which in practice gives it the reach of every service account in that
+namespace. Install each release into a namespace of its own. Worker and
+janitor pods get no Kubernetes API access.
+
+Literal `env` values are stored in a ConfigMap and in each Job. Use
+`valueFrom.secretKeyRef` or `envFrom` for anything secret.
 
 ## Values
 

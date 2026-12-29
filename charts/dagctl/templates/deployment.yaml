@@ -17,10 +17,8 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "dagctl.selectorLabels" . | nindent 8 }}
-        {{- with .Values.scheduler.podLabels }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- /* selector labels last, so podLabels cannot break the selector */}}
+        {{- toYaml (merge (include "dagctl.selectorLabels" . | fromYaml) (.Values.scheduler.podLabels | default dict)) | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- with .Values.scheduler.podAnnotations }}
@@ -65,6 +63,8 @@ spec:
           ports:
             - name: health
               containerPort: {{ int .Values.scheduler.healthPort }}
+          # /healthz already allows scheduler.livenessTimeoutSeconds of silence,
+          # including during the first project load.
           livenessProbe:
             httpGet:
               path: /healthz
@@ -84,7 +84,7 @@ spec:
             {{- include "dagctl.configMount" . | nindent 12 }}
             - name: state
               mountPath: /var/lib/dagctl
-            {{- with .Values.volumeMounts }}
+            {{- with (include "dagctl.sharedVolumeMounts" . | fromJsonArray) }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
@@ -98,18 +98,18 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
-        {{- with .Values.volumes }}
+        {{- with (include "dagctl.sharedVolumes" . | fromJsonArray) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.nodeSelector }}
+      {{- with (.Values.scheduler.nodeSelector | default .Values.nodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.tolerations }}
+      {{- with (.Values.scheduler.tolerations | default .Values.tolerations) }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (.Values.scheduler.affinity | default .Values.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}

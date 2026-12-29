@@ -19,7 +19,7 @@ spec:
         metadata:
           labels:
             app.kubernetes.io/name: {{ include "dagctl.name" . }}
-            app.kubernetes.io/instance: {{ .Release.Name }}
+            app.kubernetes.io/instance: {{ .Release.Name | quote }}
             app.kubernetes.io/component: janitor
         spec:
           serviceAccountName: {{ include "dagctl.workerServiceAccount" . }}
@@ -60,11 +60,11 @@ spec:
               {{- end }}
               resources:
                 {{- toYaml .Values.janitor.resources | nindent 16 }}
-              {{- with .Values.volumeMounts }}
+              {{- with (include "dagctl.sharedVolumeMounts" . | fromJsonArray) }}
               volumeMounts:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
-          {{- with .Values.volumes }}
+          {{- with (include "dagctl.sharedVolumes" . | fromJsonArray) }}
           volumes:
             {{- toYaml . | nindent 12 }}
           {{- end }}
