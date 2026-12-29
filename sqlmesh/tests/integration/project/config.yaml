@@ -1,0 +1,18 @@
+gateways:
+  local:
+    connection:
+      type: duckdb
+      database: db.duckdb
+    state_connection:
+      type: postgres
+      host: localhost
+      port: 54320
+      user: dagctl
+      password: dagctl-test
+      database: sqlmesh_state
+
+default_gateway: local
+
+model_defaults:
+  dialect: duckdb
+  start: 2024-01-01

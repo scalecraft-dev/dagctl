@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dagctl-sqlmesh"
+version = "0.1.0"
+description = "SQLMesh executor plugin for dagctl"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Scalecraft", email = "support@scalecraft.dev"}]
+dependencies = [
+    "dagctl>=0.2.0,<1.0",
+    "sqlmesh>=0.220",
+]
+
+[project.entry-points."dagctl.executors"]
+sqlmesh = "dagctl_sqlmesh:SQLMeshExecutor"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.4",
+    "mypy>=1.9",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: requires Kind cluster with Postgres (run 'make up' in tests/integration/)",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
