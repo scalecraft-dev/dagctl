@@ -1,24 +1,9 @@
-__version__ = "0.2.0"
+"""dagctl - pipeline executor and command-line client for the dagctl platform."""
 
+__version__ = "0.4.1"
 
-def get_state_connection(gateway=None, insecure=False):
-    try:
-        from dagctl.cloud.state import get_state_connection as _real
-        return _real(gateway=gateway, insecure=insecure)
-    except ImportError:
-        return {
-            "type": "postgres",
-            "host": "placeholder",
-            "port": 5432,
-            "database": "placeholder",
-            "user": "placeholder",
-            "password": "placeholder",
-        }
+# SQLMesh integration for hosted state (used from a project's config.py)
+from .cloud.protection import check_environment_protection
+from .cloud.state import get_fresh_token, get_state_connection
 
-
-def get_fresh_token(config=None, insecure=False):
-    try:
-        from dagctl.cloud.state import get_fresh_token as _real
-        return _real(config=config, insecure=insecure)
-    except ImportError:
-        return ""
+__all__ = ["get_state_connection", "get_fresh_token", "check_environment_protection", "__version__"]

@@ -44,6 +44,37 @@ class TestCLIBasic:
         assert "Usage:" in result.output
 
 
+class TestTopLevelHostedCommands:
+    """Released versions document the hosted commands without a `cloud` prefix."""
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["auth", "--help"],
+            ["auth", "login", "--help"],
+            ["auth", "status", "--help"],
+            ["auth", "logout", "--help"],
+            ["use-project", "--help"],
+            ["config", "--help"],
+            ["config", "generate", "--help"],
+            ["config", "current", "--help"],
+        ],
+    )
+    def test_top_level_and_cloud_alias(self, cli_runner, args):
+        top = cli_runner.invoke(cli, args)
+        alias = cli_runner.invoke(cli, ["cloud", *args])
+
+        assert top.exit_code == 0, top.output
+        assert alias.exit_code == 0, alias.output
+
+    def test_package_exports_state_helpers(self):
+        import dagctl
+
+        assert callable(dagctl.get_state_connection)
+        assert callable(dagctl.get_fresh_token)
+        assert callable(dagctl.check_environment_protection)
+
+
 class TestCloudAuthCommands:
     """Test cloud auth command group."""
 
@@ -101,7 +132,7 @@ class TestCloudConfigCommands:
         result = cli_runner.invoke(cli, ["cloud", "config", "--help"])
 
         assert result.exit_code == 0
-        assert "View and manage cloud configuration" in result.output
+        assert "View and manage hosted-platform configuration" in result.output
 
     def test_config_current_not_authenticated(self, cli_runner, temp_dagctl_home: Path):
         """Test config current when not authenticated."""
