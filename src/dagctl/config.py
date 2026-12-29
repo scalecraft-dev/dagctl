@@ -34,6 +34,22 @@ class ExecutorConfig:
     k8s_ttl_seconds_after_finished: int = 86400
     k8s_worker_env: list[dict] = field(default_factory=list)
 
+    # Worker pod template. These are passed to the Job's pod spec as written,
+    # in Kubernetes' own (camelCase) schema.
+    k8s_worker_env_from: list[dict] = field(default_factory=list)
+    k8s_pod_labels: dict[str, str] = field(default_factory=dict)
+    k8s_pod_annotations: dict[str, str] = field(default_factory=dict)
+    k8s_node_selector: dict[str, str] = field(default_factory=dict)
+    k8s_tolerations: list[dict] = field(default_factory=list)
+    k8s_affinity: dict | None = None
+    k8s_volumes: list[dict] = field(default_factory=list)
+    k8s_volume_mounts: list[dict] = field(default_factory=list)
+    k8s_init_containers: list[dict] = field(default_factory=list)
+    k8s_image_pull_secrets: list[str] = field(default_factory=list)
+    k8s_image_pull_policy: str | None = None
+    k8s_pod_security_context: dict | None = None
+    k8s_container_security_context: dict | None = None
+
     # Phase 3 fields — leader election
     leader_election_enabled: bool = False
     leader_lease_name: str = "dagctl-daemon-leader"

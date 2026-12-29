@@ -156,6 +156,37 @@ k8s:
     - name: SNOWFLAKE_ACCOUNT
       value: "abc123.us-east-1"
 
+  # Worker pod template (all optional). Values are Kubernetes pod-spec
+  # fragments, written exactly as you would in a manifest.
+  worker_env_from:
+    - secretRef:
+        name: warehouse-credentials
+  pod_labels:
+    team: data-platform
+  pod_annotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  node_selector:
+    workload: batch
+  tolerations:
+    - key: batch
+      operator: Exists
+      effect: NoSchedule
+  affinity: {}
+  volumes:
+    - name: project
+      emptyDir: {}
+  volume_mounts:
+    - name: project
+      mountPath: /app/project
+  init_containers: []         # e.g. a git-sync container that fills a volume
+  image_pull_secrets:
+    - registry-credentials
+  image_pull_policy: IfNotPresent
+  pod_security_context:
+    runAsNonRoot: true
+  container_security_context:
+    allowPrivilegeEscalation: false
+
 leader_election:              # for a multi-replica daemon
   enabled: false
   lease_name: dagctl-daemon-leader
@@ -166,6 +197,11 @@ leader_election:              # for a multi-replica daemon
 health:
   port: 8080
 ```
+
+`pod_labels` cannot replace the labels dagctl sets on worker pods
+(`app.kubernetes.io/name`, `app.kubernetes.io/managed-by`, `dagctl.io/*`).
+A pod template key of the wrong type stops `dagctl run` with an error naming
+the key.
 
 ## Dispatch Modes
 
