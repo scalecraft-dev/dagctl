@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dagctl.fullname" . }}
+  labels:
+    {{- include "dagctl.labels" . | nindent 4 }}
+data:
+  dagctl.yaml: |
+    dispatch: k8s
+    scheduler_id: {{ include "dagctl.fullname" . | quote }}
+    k8s:
+      namespace: {{ .Release.Namespace | quote }}
+      image: {{ include "dagctl.image" . | quote }}
+      image_pull_policy: {{ .Values.image.pullPolicy | quote }}
+      service_account: {{ include "dagctl.workerServiceAccount" . | quote }}
+      cpu_request: {{ include "dagctl.workerResource" (dict "root" . "section" "requests" "key" "cpu") }}
+      memory_request: {{ include "dagctl.workerResource" (dict "root" . "section" "requests" "key" "memory") }}
+      cpu_limit: {{ include "dagctl.workerResource" (dict "root" . "section" "limits" "key" "cpu") }}
+      memory_limit: {{ include "dagctl.workerResource" (dict "root" . "section" "limits" "key" "memory") }}
+      active_deadline_seconds: {{ int .Values.worker.activeDeadlineSeconds }}
+      ttl_seconds_after_finished: {{ int .Values.worker.ttlSecondsAfterFinished }}
+      max_concurrent_jobs: {{ int .Values.worker.maxConcurrentJobs }}
+      batch_size_limit: {{ int .Values.worker.batchSizeLimit }}
+      worker_env: {{ toJson .Values.env }}
+      worker_env_from: {{ toJson .Values.envFrom }}
+      pod_labels: {{ toJson .Values.worker.podLabels }}
+      pod_annotations: {{ toJson .Values.worker.podAnnotations }}
+      node_selector: {{ toJson .Values.nodeSelector }}
+      tolerations: {{ toJson .Values.tolerations }}
+      affinity: {{ toJson .Values.affinity }}
+      volumes: {{ include "dagctl.sharedVolumes" . }}
+      volume_mounts: {{ include "dagctl.sharedVolumeMounts" . }}
+      init_containers: {{ toJson .Values.initContainers }}
+      image_pull_secrets: {{ toJson .Values.imagePullSecrets }}
+      pod_security_context: {{ toJson .Values.podSecurityContext }}
+      container_security_context: {{ toJson .Values.containerSecurityContext }}
+    execution:
+      poll_interval_seconds: {{ int .Values.scheduler.pollIntervalSeconds }}
+      max_retries: {{ int .Values.scheduler.maxRetries }}
+    health:
+      port: {{ int .Values.scheduler.healthPort }}
+      liveness_timeout_seconds: {{ int .Values.scheduler.livenessTimeoutSeconds }}

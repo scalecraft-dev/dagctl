@@ -1,0 +1,8 @@
+# Project image for the end-to-end test: the dagctl base image plus the
+# Postgres driver and the test project.
+ARG BASE_IMAGE=dagctl-base:e2e
+FROM ${BASE_IMAGE}
+USER root
+RUN pip install --no-cache-dir psycopg2-binary
+COPY --chown=1000:1000 project /app/project
+USER 1000

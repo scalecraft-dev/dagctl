@@ -61,3 +61,6 @@ Thumbs.db
 *.duckdb.wal
 .cache/
 .dagctl/
+
+# Disposable end-to-end cluster (make e2e-up)
+.e2e/

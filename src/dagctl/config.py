@@ -16,6 +16,11 @@ class ExecutorConfig:
     event_handler: EventHandler = field(default_factory=JSONEventHandler)
     db_path: Path | None = None
 
+    # Identifies this scheduler's Jobs among others in the same namespace, so
+    # that after a restart it waits for its own surviving Jobs and nobody
+    # else's. Defaults to a value derived from the environment and project path.
+    scheduler_id: str | None = None
+
     # Phase 2 fields
     dispatch_mode: str = "in-process"
     max_concurrent_jobs: int = 4
@@ -34,6 +39,22 @@ class ExecutorConfig:
     k8s_ttl_seconds_after_finished: int = 86400
     k8s_worker_env: list[dict] = field(default_factory=list)
 
+    # Worker pod template. These are passed to the Job's pod spec as written,
+    # in Kubernetes' own (camelCase) schema.
+    k8s_worker_env_from: list[dict] = field(default_factory=list)
+    k8s_pod_labels: dict[str, str] = field(default_factory=dict)
+    k8s_pod_annotations: dict[str, str] = field(default_factory=dict)
+    k8s_node_selector: dict[str, str] = field(default_factory=dict)
+    k8s_tolerations: list[dict] = field(default_factory=list)
+    k8s_affinity: dict | None = None
+    k8s_volumes: list[dict] = field(default_factory=list)
+    k8s_volume_mounts: list[dict] = field(default_factory=list)
+    k8s_init_containers: list[dict] = field(default_factory=list)
+    k8s_image_pull_secrets: list[str] = field(default_factory=list)
+    k8s_image_pull_policy: str | None = None
+    k8s_pod_security_context: dict | None = None
+    k8s_container_security_context: dict | None = None
+
     # Phase 3 fields — leader election
     leader_election_enabled: bool = False
     leader_lease_name: str = "dagctl-daemon-leader"
@@ -43,6 +64,9 @@ class ExecutorConfig:
 
     # Phase 3 fields — health
     health_port: int = 8080
+    # /healthz reports failure after this long without progress from the main
+    # loop. Must exceed the time to load the project and check its intervals.
+    health_liveness_timeout_seconds: int = 900
 
 
 class ConfigError(Exception):
@@ -78,6 +102,12 @@ def validate_dispatch(config: "ExecutorConfig") -> None:
     Kept as an explicit call (not __post_init__) so partial configs can still be
     constructed directly — e.g. in tests — and validated only when a run starts.
     """
+    timeout = config.health_liveness_timeout_seconds
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ConfigError(
+            "health.liveness_timeout_seconds must be a positive number of seconds "
+            f"(got {timeout!r})."
+        )
     if config.dispatch_mode != "k8s":
         return
     missing = [

@@ -1,0 +1,33 @@
+# The scheduler creates and watches worker Jobs in its own namespace only.
+# Worker and janitor pods get no Kubernetes API permissions.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "dagctl.fullname" . }}
+  labels:
+    {{- include "dagctl.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "dagctl.fullname" . }}
+  labels:
+    {{- include "dagctl.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "dagctl.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "dagctl.schedulerServiceAccount" . }}
+    namespace: {{ .Release.Namespace }}

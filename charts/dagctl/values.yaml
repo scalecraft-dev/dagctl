@@ -1,0 +1,133 @@
+# One image is used for the scheduler, the worker Jobs and the janitor. It must
+# contain dagctl, an executor plugin (dagctl-sqlmesh) and - unless you deliver
+# the project through `volumes` + `initContainers` - your project's code.
+image:
+  repository: ""        # REQUIRED
+  tag: ""               # REQUIRED - quote it, so 20261229 or 1e3 stay strings
+  pullPolicy: IfNotPresent
+imagePullSecrets: []    # list of Secret names
+
+nameOverride: ""
+fullnameOverride: ""
+
+project:
+  path: /app/project    # where the project lives inside the image
+  # The engine writes a cache under <path>/.cache when it loads the project.
+  # Project files baked into an image are normally not writable by the pod's
+  # user, so a scratch volume is mounted there in every pod.
+  cacheVolume:
+    enabled: true
+  environment: ""       # REQUIRED - the environment to keep up to date, e.g. prod
+  executor: sqlmesh
+
+# Environment for every pod that loads the project: scheduler, workers, janitor.
+# Put warehouse and state-database settings here.
+# Entries must be `value`, `valueFrom.secretKeyRef` or `valueFrom.configMapKeyRef`.
+# Never put a secret in `value`: these entries are copied into a ConfigMap and
+# into every worker Job. Reference a Secret instead.
+env: []
+#  - name: SNOWFLAKE_ACCOUNT
+#    value: abc123
+#  - name: SNOWFLAKE_PASSWORD
+#    valueFrom:
+#      secretKeyRef:
+#        name: warehouse
+#        key: password
+envFrom: []
+#  - secretRef:
+#      name: warehouse
+
+# Pod shape shared by the scheduler, workers and janitor, so that all three see
+# the same project code. `scheduler.nodeSelector`, `scheduler.tolerations` and
+# `scheduler.affinity` override placement for the scheduler alone, e.g. to keep
+# it off a spot pool that the workers use.
+# A volume mounted at project.path must be writable: the chart mounts
+# dagctl.yaml and the cache directory inside it. The volume name
+# `project-cache` is reserved.
+volumes: []
+volumeMounts: []
+initContainers: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+scheduler:
+  pollIntervalSeconds: 60
+  maxRetries: 3
+  healthPort: 8080
+  # The scheduler is restarted after this long without progress. Loading the
+  # project and checking intervals is one uninterrupted step: keep this well
+  # above how long that takes for your project.
+  livenessTimeoutSeconds: 900
+  # Empty means "use the shared value above"; the scheduler cannot opt out of
+  # a shared setting, only replace it.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+  podLabels: {}
+  podAnnotations: {}
+  # Seconds the scheduler is given to stop. Worker Jobs keep running through
+  # a restart; the next scheduler waits for them before planning new work.
+  terminationGracePeriodSeconds: 60
+  serviceAccount:
+    create: true
+    name: ""            # defaults to <release>-dagctl
+    annotations: {}
+
+# The scheduler's own bookkeeping (SQLite). It is a single-writer file, so the
+# chart always runs exactly one scheduler pod and replaces it on upgrade.
+# Without persistence a restarted scheduler still waits for Jobs that are
+# running, but it cannot record how they ended and its run history is lost.
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: ""      # cluster default when empty
+  existingClaim: ""
+
+worker:
+  maxConcurrentJobs: 4
+  batchSizeLimit: 24
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 86400
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  podLabels: {}
+  podAnnotations: {}
+  serviceAccount:
+    create: true
+    name: ""            # defaults to <release>-dagctl-worker
+    # e.g. iam.gke.io/gcp-service-account or eks.amazonaws.com/role-arn
+    annotations: {}
+
+# Removes expired environments and unreferenced tables. Runs with the worker
+# service account.
+janitor:
+  enabled: true
+  schedule: "17 3 * * *"
+  activeDeadlineSeconds: 3600
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 2Gi

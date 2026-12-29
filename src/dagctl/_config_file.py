@@ -51,6 +51,7 @@ def apply_config_to_kwargs(
 
     top_level_map = {
         "dispatch": "dispatch_mode",
+        "scheduler_id": "scheduler_id",
     }
     for yaml_key, config_key in top_level_map.items():
         if yaml_key in raw:
@@ -105,12 +106,19 @@ def apply_config_to_kwargs(
     if isinstance(health_section, dict):
         if "port" in health_section:
             result["health_port"] = health_section["port"]
+        if "liveness_timeout_seconds" in health_section:
+            result["health_liveness_timeout_seconds"] = health_section[
+                "liveness_timeout_seconds"
+            ]
 
     k8s_for_env = raw.get("k8s", {})
     if isinstance(k8s_for_env, dict) and "worker_env" in k8s_for_env:
         worker_env = k8s_for_env["worker_env"]
         if isinstance(worker_env, list):
             result["k8s_worker_env"] = worker_env
+
+    if isinstance(k8s_section, dict):
+        result.update(_pod_template_kwargs(k8s_section))
 
     _warn_unknown_keys(raw)
 
@@ -121,8 +129,66 @@ def apply_config_to_kwargs(
     return result
 
 
+# dagctl.yaml key under `k8s:` -> (ExecutorConfig field, expected YAML type).
+# The values are Kubernetes pod-spec fragments and are passed through as written.
+_POD_TEMPLATE_KEYS: dict[str, tuple[str, type]] = {
+    "worker_env_from": ("k8s_worker_env_from", list),
+    "pod_labels": ("k8s_pod_labels", dict),
+    "pod_annotations": ("k8s_pod_annotations", dict),
+    "node_selector": ("k8s_node_selector", dict),
+    "tolerations": ("k8s_tolerations", list),
+    "affinity": ("k8s_affinity", dict),
+    "volumes": ("k8s_volumes", list),
+    "volume_mounts": ("k8s_volume_mounts", list),
+    "init_containers": ("k8s_init_containers", list),
+    "image_pull_secrets": ("k8s_image_pull_secrets", list),
+    "image_pull_policy": ("k8s_image_pull_policy", str),
+    "pod_security_context": ("k8s_pod_security_context", dict),
+    "container_security_context": ("k8s_container_security_context", dict),
+}
+
+_STRING_MAP_KEYS = {"pod_labels", "pod_annotations", "node_selector"}
+_DICT_LIST_KEYS = {
+    "worker_env_from", "tolerations", "volumes", "volume_mounts", "init_containers",
+}
+
+
+def _pod_template_kwargs(k8s_section: dict[str, Any]) -> dict[str, Any]:
+    """Validate and map the worker pod template keys of the `k8s:` section.
+
+    A wrong shape here would otherwise surface as a rejected Job at dispatch
+    time, or as a pod that silently lacks a volume or a node selector, so it
+    is a hard error when the config is loaded.
+    """
+    from .config import ConfigError
+
+    result: dict[str, Any] = {}
+    for yaml_key, (config_key, expected) in _POD_TEMPLATE_KEYS.items():
+        if yaml_key not in k8s_section or k8s_section[yaml_key] is None:
+            continue
+        value = k8s_section[yaml_key]
+        kind = "mapping" if expected is dict else "list" if expected is list else "string"
+        if not isinstance(value, expected):
+            raise ConfigError(f"dagctl.yaml: k8s.{yaml_key} must be a {kind}.")
+        if yaml_key in _STRING_MAP_KEYS:
+            bad = [k for k, v in value.items() if not isinstance(v, str)]
+            if bad:
+                raise ConfigError(
+                    f"dagctl.yaml: k8s.{yaml_key} values must be strings "
+                    f"(quote them): {', '.join(sorted(map(str, bad)))}."
+                )
+        if yaml_key in _DICT_LIST_KEYS and not all(isinstance(v, dict) for v in value):
+            raise ConfigError(f"dagctl.yaml: every item of k8s.{yaml_key} must be a mapping.")
+        if yaml_key == "image_pull_secrets" and not all(isinstance(v, str) for v in value):
+            raise ConfigError(
+                "dagctl.yaml: k8s.image_pull_secrets must be a list of Secret names."
+            )
+        result[config_key] = value
+    return result
+
+
 _KNOWN_TOP_LEVEL_KEYS = {
-    "dispatch", "environment", "project_path", "executor",
+    "dispatch", "environment", "project_path", "executor", "scheduler_id",
     "k8s", "execution", "leader_election", "health",
 }
 
@@ -131,6 +197,7 @@ _KNOWN_K8S_KEYS = {
     "cpu_request", "memory_request", "cpu_limit", "memory_limit",
     "active_deadline_seconds", "ttl_seconds_after_finished",
     "max_concurrent_jobs", "batch_size_limit", "worker_env",
+    *_POD_TEMPLATE_KEYS,
 }
 
 _KNOWN_EXECUTION_KEYS = {
@@ -142,7 +209,7 @@ _KNOWN_LEADER_KEYS = {
     "enabled", "lease_name", "lease_duration", "renew_deadline", "retry_period",
 }
 
-_KNOWN_HEALTH_KEYS = {"port"}
+_KNOWN_HEALTH_KEYS = {"port", "liveness_timeout_seconds"}
 
 
 def _warn_unknown_keys(raw: dict[str, Any]) -> None:

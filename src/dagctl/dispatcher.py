@@ -10,6 +10,15 @@ from .executor import Executor
 from .models import IntervalTask, TaskResult
 
 
+class DispatchRejectedError(Exception):
+    """The execution backend refused this batch and retrying it cannot help.
+
+    For example Kubernetes rejecting the Job as invalid or forbidden. The
+    runner records the batch's tasks as failed, with this message, instead of
+    resubmitting the same request indefinitely.
+    """
+
+
 @dataclass(frozen=True)
 class DispatchStatus:
     dispatch_id: str
