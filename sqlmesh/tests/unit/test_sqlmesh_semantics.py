@@ -7,13 +7,10 @@ start date that falls inside an interval.
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
 
-from dagctl.models import IntervalTask, TaskState
+from dagctl.models import IntervalTask
 from sqlmesh import Context
 from sqlmesh.utils import sys_path
-
-from dagctl_sqlmesh import SQLMeshExecutor
 
 HOUR = 3_600_000
 DAY = 24 * HOUR
@@ -209,48 +206,162 @@ def test_signal_that_cannot_be_evaluated_holds_back_only_its_own_model(tmp_path,
 
 
 # ---------------------------------------------------------------------------
+# Signals hold back what is downstream too
+# ---------------------------------------------------------------------------
+
+
+def _gated_pair(tmp_path, signal_body: str, signal_call: str) -> Path:
+    project = _new_project(tmp_path, "  start: 2 days ago\n")
+    (project / "signals").mkdir()
+    (project / "signals" / "__init__.py").write_text("")
+    (project / "signals" / "gate.py").write_text(
+        "import os\nfrom sqlmesh import DatetimeRanges, signal\n\n\n" + signal_body
+    )
+    (project / "models" / "up.sql").write_text(
+        "MODEL (name t.up, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), cron '@daily', "
+        f"signals ({signal_call}));\nSELECT @start_ds::DATE AS ds, 1 AS n\n"
+    )
+    (project / "models" / "through.sql").write_text(
+        "MODEL (name t.through, kind VIEW);\nSELECT ds, n FROM t.up\n"
+    )
+    (project / "models" / "down.sql").write_text(
+        "MODEL (name t.down, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), cron '@daily');\n"
+        "SELECT ds, n FROM t.through WHERE ds BETWEEN @start_ds AND @end_ds\n"
+    )
+    (project / "models" / "free.sql").write_text(
+        "MODEL (name t.free, kind FULL, cron '@daily');\nSELECT 1 AS x\n"
+    )
+    ctx = _context(project)
+    ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+    ctx.close()
+    return project
+
+
+def test_model_downstream_of_an_unready_signal_waits_with_it(tmp_path, executor):
+    """Otherwise it runs before its input has arrived, finds nothing, and is
+    recorded as complete: it would not be filled when the input does land."""
+    flag = tmp_path / "source-data-has-landed"
+    project = _gated_pair(
+        tmp_path,
+        "@signal()\ndef file_exists(batch: DatetimeRanges, path: str) -> bool:\n"
+        "    return os.path.exists(path)\n",
+        f"file_exists(path := '{flag}')",
+    )
+
+    assert {_short(t) for t in executor.check_intervals(str(project), "prod")} == {"free"}
+    _drain(executor, project)  # runs `free`; must not touch `down`
+
+    flag.write_text("ready")
+    planned = executor.check_intervals(str(project), "prod")
+    assert {_short(t) for t in planned} == {"up", "down"}
+    _drain(executor, project)
+
+    ctx = _context(project)
+    try:
+        assert ctx.engine_adapter.fetchall("SELECT COUNT(*) FROM t.down") == [(2,)]
+    finally:
+        ctx.close()
+
+
+def test_signal_that_cannot_be_evaluated_holds_back_its_model_and_what_reads_it(
+    tmp_path, executor
+):
+    project = _gated_pair(
+        tmp_path,
+        "@signal()\ndef always_raises(batch: DatetimeRanges) -> bool:\n"
+        "    raise RuntimeError('source system unreachable')\n",
+        "always_raises()",
+    )
+
+    assert {_short(t) for t in executor.check_intervals(str(project), "prod")} == {"free"}
+
+
+# ---------------------------------------------------------------------------
 # A start date that falls inside an interval
 # ---------------------------------------------------------------------------
 
 
-class TestRunEndForAFirstPartialInterval:
-    """SQLMesh runs an interval that begins before the model's start only when
-    asked for at least one interval's worth of time after that start."""
+def test_lone_first_interval_that_begins_before_the_start_is_filled(tmp_path, executor):
+    """A daily model that started 25 hours ago has one day due, and that day
+    began before the start. SQLMesh only runs it when asked for a full day's
+    worth of time after the start."""
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=25)
+    project = _new_project(tmp_path)
+    (project / "models" / "d.sql").write_text(
+        "MODEL (name t.d, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), cron '@daily', "
+        f"start '{start:%Y-%m-%d %H:%M:%S}');\nSELECT @start_ds::DATE AS ds, 1 AS n\n"
+    )
+    ctx = _context(project)
+    ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+    ctx.close()
 
-    def _end(self, *, task_start, task_end, model_start, unit=DAY, allow_partials=False):
-        snapshot = MagicMock()
-        snapshot.node.start = None if model_start is None else model_start  # epoch ms
-        snapshot.node.interval_unit.milliseconds = unit
-        snapshot.is_model = True
-        snapshot.model.allow_partials = allow_partials
-        member = MagicMock()
-        member.name = "m"
-        env = MagicMock()
-        env.snapshots = [member]
-        ctx = MagicMock()
-        ctx.state_sync.get_snapshots.return_value = {member.snapshot_id: snapshot}
-        task = IntervalTask(
-            task_id="t", run_id="r", model_fqn="m", interval_start_ms=task_start,
-            interval_end_ms=task_end, state=TaskState.RUNNING, dependencies=frozenset(),
+    planned = executor.check_intervals(str(project), "prod")
+    assert planned, "the day the model started in is due"
+
+    ran = _drain(executor, project)
+
+    assert len(ran) == len(planned)
+    ctx = _context(project)
+    try:
+        assert ctx.engine_adapter.fetchall("SELECT COUNT(*) FROM t.d")[0][0] >= 1
+    finally:
+        ctx.close()
+
+
+def test_start_inherited_from_what_a_model_reads_is_honoured(tmp_path, executor):
+    """A monthly model with no start of its own takes it from its parent, which
+    starts mid-month. Its first month must be filled like the parent's, not
+    planned alone and fail on every cycle."""
+    today = datetime.now(timezone.utc).date()
+    month = today.replace(day=1)
+    for _ in range(3):
+        month = (month - timedelta(days=1)).replace(day=1)
+    start = month.replace(day=15)
+    project = _new_project(tmp_path)
+    (project / "models" / "parent.sql").write_text(
+        "MODEL (name t.parent, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), "
+        f"cron '@monthly', start '{start}');\nSELECT @start_ds::DATE AS ds, 1 AS n\n"
+    )
+    (project / "models" / "child.sql").write_text(
+        "MODEL (name t.child, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), "
+        "cron '@monthly');\n"
+        "SELECT ds, n FROM t.parent WHERE ds BETWEEN @start_ds AND @end_ds\n"
+    )
+    ctx = _context(project)
+    ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+    ctx.close()
+
+    planned = executor.check_intervals(str(project), "prod")
+    assert {_short(t) for t in planned} == {"parent", "child"}
+    for name in ("parent", "child"):
+        first = min((t for t in planned if _short(t) == name), key=lambda t: t.interval_start_ms)
+        assert first.interval_end_ms - first.interval_start_ms > 45 * DAY, (
+            f"{name}: the month it starts in was not joined to the next"
         )
-        return SQLMeshExecutor()._run_end_ms(ctx, env, task)
 
-    def test_aligned_start_leaves_the_end_alone(self):
-        assert self._end(task_start=10 * DAY, task_end=11 * DAY, model_start=10 * DAY) == 11 * DAY
+    _drain(executor, project)
+    assert executor.check_intervals(str(project), "prod") == []
 
-    def test_no_start_leaves_the_end_alone(self):
-        assert self._end(task_start=10 * DAY, task_end=11 * DAY, model_start=None) == 11 * DAY
 
-    def test_lone_partial_interval_is_asked_for_a_full_interval_past_the_start(self):
-        start = 10 * DAY + 9 * HOUR
-        assert self._end(task_start=10 * DAY, task_end=11 * DAY, model_start=start) == start + DAY
+# ---------------------------------------------------------------------------
+# What is not a task
+# ---------------------------------------------------------------------------
 
-    def test_partial_interval_joined_to_the_next_already_spans_enough(self):
-        start = 10 * DAY + 9 * HOUR
-        assert self._end(task_start=10 * DAY, task_end=12 * DAY, model_start=start) == 12 * DAY
 
-    def test_model_that_allows_partial_intervals_is_left_alone(self):
-        start = 10 * DAY + 9 * HOUR
-        assert self._end(
-            task_start=10 * DAY, task_end=11 * DAY, model_start=start, allow_partials=True
-        ) == 11 * DAY
+def test_standalone_audit_is_not_planned_as_a_task(tmp_path, executor):
+    """It is not a model and cannot be run one at a time; planned, it failed
+    with "nothing to run" on every cycle."""
+    project = _new_project(tmp_path, "  start: 1 day ago\n")
+    (project / "models" / "m.sql").write_text(
+        "MODEL (name t.m, kind FULL, cron '@daily');\nSELECT 1 AS x\n"
+    )
+    (project / "audits").mkdir()
+    (project / "audits" / "check.sql").write_text(
+        "AUDIT (name m_has_rows, standalone true);\nSELECT 1 FROM t.m WHERE x IS NULL\n"
+    )
+    ctx = _context(project)
+    ctx.plan(environment="prod", no_prompts=True, auto_apply=True, skip_backfill=True)
+    ctx.close()
+
+    assert {_short(t) for t in executor.check_intervals(str(project), "prod")} == {"m"}
+    _drain(executor, project)

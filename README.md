@@ -81,7 +81,7 @@ pip install -e '.[k8s]' -e ./sqlmesh
 dagctl run --environment dev --dry-run
 ```
 
-See the [executor guide](https://github.com/scalecraft-dev/dagctl/blob/main/docs/executor.md). The SQLMesh plugin lives in [`sqlmesh/`](https://github.com/scalecraft-dev/dagctl/tree/main/sqlmesh).
+See the [executor guide](https://github.com/scalecraft-dev/dagctl/blob/main/docs/executor.md). The SQLMesh plugin lives in [`sqlmesh/`](https://github.com/scalecraft-dev/dagctl/tree/main/sqlmesh). To run it on your own Kubernetes cluster, use the [Helm chart](https://github.com/scalecraft-dev/dagctl/tree/main/charts/dagctl): a scheduler that creates a Job per piece of work, a cleanup CronJob, and an optional Job that applies each new image's model changes.
 
 ## Documentation
 

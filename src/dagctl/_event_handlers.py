@@ -57,6 +57,11 @@ class ConsoleEventHandler:
                 print(f"{prefix} Checking for missing intervals...")
             elif data.phase == "executing":
                 print(f"{prefix} Executing...")
+            elif data.phase == "waiting_for_environment":
+                print(f"{prefix} Waiting: {data.status}")
+            elif data.phase == "draining":
+                jobs = (data.summary or {}).get("jobs_running", "?")
+                print(f"{prefix} Waiting for {jobs} Job(s) from before the restart...")
 
         elif event.event_type == "run.started":
             if not isinstance(data, RunEventData):
@@ -101,6 +106,10 @@ class ConsoleEventHandler:
                 return
             self._completed_tasks += 1
             print(f"{prefix} Failed: {event.model_fqn} — {data.error_message}")
+
+        elif event.event_type == "task.deferred":
+            if isinstance(data, TaskEventData):
+                print(f"{prefix} Backing off: {event.model_fqn} — {data.error_message}")
 
         elif event.event_type == "run.completed":
             if not isinstance(data, RunEventData):

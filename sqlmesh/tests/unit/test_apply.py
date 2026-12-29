@@ -224,3 +224,25 @@ def test_project_with_no_models_is_refused(executor, project):
         executor.apply(project, "prod")
 
     assert len(executor.get_dag(project, "prod").models) == 2, "the environment was changed"
+
+
+@pytest.mark.parametrize("edit", ["add", "change"])
+def test_change_that_touches_only_a_standalone_audit_is_applied(executor, project, edit):
+    """An audit has no data to fill; asking SQLMesh to fill "just the audit"
+    made the whole apply fail."""
+    audits = Path(project) / "audits"
+    audits.mkdir()
+    audit = audits / "check.sql"
+    header = "AUDIT (name up_ok, standalone true);\n"
+    if edit == "change":
+        audit.write_text(header + "SELECT 1 FROM t.up WHERE x IS NULL\n")
+        executor.apply(project, "prod")
+        audit.write_text(header + "SELECT 1 FROM t.up WHERE x < 0\n")
+    else:
+        executor.apply(project, "prod")
+        audit.write_text(header + "SELECT 1 FROM t.up WHERE x IS NULL\n")
+
+    summary = executor.apply(project, "prod")
+
+    assert summary.startswith("Applied to 'prod'")
+    assert executor.apply(project, "prod").startswith("No changes")

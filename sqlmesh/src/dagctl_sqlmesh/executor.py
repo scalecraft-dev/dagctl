@@ -26,6 +26,7 @@ from .sqlmesh_compat import (
     reset_state_sync,
     snapshot_version,
 )
+from .state_view import EnvironmentSnapshots, scoped_to_task, upstream_closure
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class SQLMeshExecutor:
     def __init__(self) -> None:
         self._ctx: Context | None = None
         self._console: StatsCapturingConsole | None = None
+        self._snapshots = EnvironmentSnapshots()
 
     def _get_or_create_context(self, project_path: str) -> tuple[Context, StatsCapturingConsole]:
         with _context_creation_lock:
@@ -89,7 +91,7 @@ class SQLMeshExecutor:
         self, project_path: str, environment: str
     ) -> list[IntervalTask]:
         ctx, _ = self._get_or_create_context(project_path)
-        builder = TaskGraphBuilder(ctx, environment)
+        builder = TaskGraphBuilder(ctx, environment, snapshot_cache=self._snapshots)
         return builder.check_intervals()
 
     def execute(
@@ -158,31 +160,41 @@ class SQLMeshExecutor:
 
             interrupted = False
             try:
-                result = ctx.run(**run_kwargs)
+                # SQLMesh would otherwise read and parse every snapshot of the
+                # environment to run this one model.
+                with scoped_to_task(ctx, env, task.model_fqn):
+                    result = ctx.run(**run_kwargs)
             except SystemExit as exit_request:
                 # exit_on_env_update makes SQLMesh exit when a plan changes the
                 # environment mid-run. Anything else that exits is the model's
                 # own doing and is judged below like any other outcome.
                 interrupted = True
                 exit_code = exit_request.code
+                run_failed = False
             except UnboundLocalError as e:
                 # Raised by some SQLMesh versions on the same condition.
                 if "completion_status" not in str(e):
                     raise
                 interrupted = True
                 exit_code = None
+                run_failed = False
             else:
-                if is_execution_failure(result):
-                    error_msg = console.get_error(task.model_fqn)
-                    if not error_msg:
-                        error_msg = "Model execution failed — no error details captured"
-                    return failed(error_msg)
+                run_failed = is_execution_failure(result)
 
+            # Whatever happened, first see whether the environment still holds
+            # what this task was planned for. If not, its outcome (a failure
+            # included) says nothing about the task.
             reset_state_sync(ctx)
             env_after = get_environment(ctx, environment)
             reason = overtaken(env_after)
             if reason:
                 return failed(reason, superseded=True)
+
+            if run_failed:
+                error_msg = console.get_error(task.model_fqn)
+                if not error_msg:
+                    error_msg = "Model execution failed — no error details captured"
+                return failed(error_msg)
 
             if interval_is_recorded(
                 ctx, env_after, task.model_fqn, task.interval_start_ms, task.interval_end_ms
@@ -228,23 +240,35 @@ class SQLMeshExecutor:
         except Exception as e:
             logger.error(f"Execution failed for {task.model_fqn}: {e}")
             logger.error(traceback.format_exc())
+            try:
+                reset_state_sync(ctx)
+                reason = overtaken(get_environment(ctx, environment))
+            except Exception:
+                reason = None
+            if reason:
+                return failed(reason, superseded=True)
             return failed(str(e))
 
     def _run_end_ms(self, ctx: Context, env, task: IntervalTask) -> int:
         """The end to give SQLMesh for a task.
 
         Normally the task's own end. The exception is a first interval that
-        begins before the model's own start and stands alone: SQLMesh only
-        runs it when asked for at least one full interval's worth of time
-        from the start, so the end is moved that far out (which still selects
-        only that interval).
+        begins before the model's start (its own, or the one it inherits from
+        what it reads) and stands alone: SQLMesh only runs it when asked for
+        at least one full interval's worth of time from the start, so the end
+        is moved that far out (which still selects only that interval).
         """
-        member = environment_member(env, task.model_fqn)
-        snapshot = ctx.state_sync.get_snapshots([member.snapshot_id]).get(member.snapshot_id)
+        closure = upstream_closure(env, task.model_fqn)
+        loaded = ctx.state_sync.get_snapshots(
+            [info for info in env.snapshots if str(info.name) in closure]
+        )
+        snapshot = next(
+            (s for s in loaded.values() if str(s.name) == task.model_fqn), None
+        )
         if snapshot is None or allows_partial_intervals(snapshot):
             return task.interval_end_ms
-        start_ms = model_start_ms(snapshot)
-        if start_ms is None or start_ms <= task.interval_start_ms:
+        start_ms = model_start_ms(snapshot, loaded, relative_to_ms=task.interval_end_ms)
+        if start_ms <= task.interval_start_ms:
             return task.interval_end_ms
         return max(task.interval_end_ms, start_ms + interval_unit_ms(snapshot))
 
@@ -283,18 +307,27 @@ class SQLMeshExecutor:
             added = {str(s.name) for s in diff.added}
             modified = {str(name) for name in diff.modified_snapshots}
             removed = len(diff.removed_snapshots)
+            # Only models have data to fill; a standalone audit does not.
+            fillable = {
+                str(snapshot.name)
+                for snapshot in diff.snapshots.values()
+                if snapshot.is_model and str(snapshot.name) in (added | modified)
+            }
 
             if not skip_backfill:
                 # Left to itself the plan would also fill whatever else happens
                 # to be due, which is the scheduler's work and may be running
                 # in its Jobs right now. Fill only what this change adds or
                 # modifies (SQLMesh includes what those read from); a change
-                # that only removes models has nothing to fill.
-                changed = sorted(added | modified)
+                # with no model in it (removals, audits) has nothing to fill.
                 plan = ctx.plan_builder(
                     environment,
                     skip_tests=True,  # they ran for the first build
-                    **({"backfill_models": changed} if changed else {"skip_backfill": True}),
+                    **(
+                        {"backfill_models": sorted(fillable)}
+                        if fillable
+                        else {"skip_backfill": True}
+                    ),
                 ).build()
 
             ctx.apply(plan)
