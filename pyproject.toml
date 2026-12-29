@@ -68,6 +68,11 @@ dagctl = "dagctl.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.pytest.ini_options]
+markers = [
+    "e2e: needs a disposable Kubernetes cluster (see tests/e2e/test_chart.py)",
+]
+
 [tool.ruff]
 line-length = 100
 

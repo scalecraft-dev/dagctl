@@ -1,4 +1,4 @@
-.PHONY: help clean build verify test-build upload-test upload-prod install-test install-dev test lint format release-test version kind-up kind-down kind-build kind-deploy test-e2e
+.PHONY: help clean build verify test-build upload-test upload-prod install-test install-dev test lint format release-test version kind-up kind-down kind-build kind-deploy test-e2e e2e-up e2e-images test-e2e-chart e2e-down e2e
 
 help: ## Show this help message
 	@echo "Available commands:"
@@ -105,6 +105,38 @@ kind-deploy: kind-build ## Build, load, and apply manifests
 
 test-e2e: ## Run E2E tests (requires kind cluster)
 	pytest tests/e2e/ -v -m e2e --timeout=300
+
+# ---------------------------------------------------------------------------
+# End-to-end: the Helm chart on a disposable kind cluster
+# ---------------------------------------------------------------------------
+# The cluster gets its own kubeconfig file, so these targets never read or
+# change ~/.kube/config or its current context.
+
+E2E_CLUSTER ?= dagctl-e2e
+E2E_KUBECONFIG ?= $(CURDIR)/.e2e/kubeconfig
+E2E_IMAGE ?= dagctl-e2e-project:e2e
+
+e2e-up: ## Create a disposable kind cluster for the chart end-to-end test
+	@mkdir -p $(dir $(E2E_KUBECONFIG))
+	@if kind get clusters 2>/dev/null | grep -qx $(E2E_CLUSTER); then \
+		echo "kind cluster '$(E2E_CLUSTER)' already exists"; \
+	else \
+		kind create cluster --name $(E2E_CLUSTER) --kubeconfig $(E2E_KUBECONFIG) --wait 120s; \
+	fi
+
+e2e-images: ## Build the base and test-project images and load them into the cluster
+	docker build -t dagctl-base:e2e .
+	docker build -t $(E2E_IMAGE) -f tests/e2e/Dockerfile.project tests/e2e
+	kind load docker-image $(E2E_IMAGE) --name $(E2E_CLUSTER)
+
+test-e2e-chart: ## Install the chart and run a real SQLMesh project through it
+	DAGCTL_E2E_KUBECONFIG=$(E2E_KUBECONFIG) DAGCTL_E2E_IMAGE=$(E2E_IMAGE) \
+		pytest tests/e2e/test_chart.py -v
+
+e2e-down: ## Delete the disposable cluster
+	kind delete cluster --name $(E2E_CLUSTER) --kubeconfig $(E2E_KUBECONFIG)
+
+e2e: e2e-up e2e-images test-e2e-chart ## Create the cluster, build images, run the chart test
 
 # Complete workflow for test PyPI
 release-test: clean build verify upload-test ## Complete release workflow for Test PyPI

@@ -88,6 +88,20 @@ janitor pods get no Kubernetes API access.
 Literal `env` values are stored in a ConfigMap and in each Job. Use
 `valueFrom.secretKeyRef` or `envFrom` for anything secret.
 
+## Testing
+
+`tests/e2e/test_chart.py` installs this chart into a disposable kind cluster
+and runs a real SQLMesh project through it (Postgres as warehouse and state),
+including a scheduler restart mid-run and a failing model:
+
+```bash
+make e2e          # create the cluster, build images, run the test
+make e2e-down     # delete the cluster
+```
+
+The cluster uses its own kubeconfig file under `.e2e/`; your own kubeconfig
+is never read or changed.
+
 ## Values
 
 See [`values.yaml`](values.yaml); every value is documented there.

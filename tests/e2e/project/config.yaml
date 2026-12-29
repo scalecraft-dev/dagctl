@@ -1,0 +1,16 @@
+# A small real SQLMesh project for the end-to-end test: Postgres is both the
+# warehouse and the SQLMesh state store, so every pod sees the same data.
+gateways:
+  warehouse:
+    connection:
+      type: postgres
+      host: "{{ env_var('E2E_PGHOST', 'localhost') }}"
+      port: {{ env_var('E2E_PGPORT', '5432') }}
+      user: "{{ env_var('E2E_PGUSER', 'dagctl') }}"
+      password: "{{ env_var('E2E_PGPASSWORD', 'dagctl-e2e') }}"
+      database: "{{ env_var('E2E_PGDATABASE', 'dagctl') }}"
+
+default_gateway: warehouse
+
+model_defaults:
+  dialect: postgres

@@ -1,0 +1,53 @@
+# Throwaway Postgres for the end-to-end test: warehouse and SQLMesh state.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: e2e-postgres
+stringData:
+  password: dagctl-e2e
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          args: ["-c", "max_connections=200"]
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: dagctl
+            - name: POSTGRES_DB
+              value: dagctl
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: e2e-postgres
+                  key: password
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "dagctl", "-d", "dagctl"]
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

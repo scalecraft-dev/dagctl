@@ -1,0 +1,45 @@
+# Chart values for the end-to-end test.
+image:
+  repository: dagctl-e2e-project
+  tag: "1"
+  pullPolicy: Never   # loaded into the kind node, never pulled
+
+project:
+  environment: prod
+
+env:
+  - name: E2E_PGHOST
+    value: postgres
+  - name: E2E_PGPASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: e2e-postgres
+        key: password
+
+scheduler:
+  pollIntervalSeconds: 10
+  maxRetries: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+worker:
+  maxConcurrentJobs: 4
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+janitor:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
